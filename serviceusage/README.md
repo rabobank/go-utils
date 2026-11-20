@@ -7,8 +7,18 @@ A simple program that iterates over cf service instances of the given service_of
 * `CF_API_ADDR` - The Cloud Foundry API endpoint (https://api.sys.blabla.com). This environment variable is required.
 * `CF_USERNAME` - The Cloud Foundry username. This environment variable is required.
 * `CF_PASSWORD` - The Cloud Foundry password. This environment variable is required.
-* `SERVICE_OFFERING` - The name of the service offering to check for (rds-service, config-hub, credhub. This environment variable is required.
+* `SERVICE_OFFERINGS` - Comma-separated service offering names (for example `rds-service,config-hub,credhub`). Required.
 * `SKIP_SSL_VALIDATION` - defaults to `false`.
+
+## Output
+
+`./serviceusage` keeps the original startup messages and fixed-width table on
+stdout. Use `./serviceusage --json` to opt in to a JSON array on stdout, with
+startup messages and diagnostics on stderr. No matching rows produce `[]`.
+
+Each record has seven string fields: `offering_name`, `service_instance`,
+`updated_at`, `last_operation` (the last operation's update time), `org`,
+`space`, and `bound_app`. The two timestamps use RFC 3339.
 
 Create the uaa user that runs the serviceusage program:
 ```

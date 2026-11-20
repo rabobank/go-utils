@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"flag"
 	"fmt"
 	"github.com/cloudfoundry/go-cfclient/v3/client"
 	"github.com/cloudfoundry/go-cfclient/v3/config"
 	"github.com/cloudfoundry/go-cfclient/v3/resource"
+	"io"
 	"log"
 	"os"
 	"sort"
@@ -29,23 +32,23 @@ var (
 	spaceCacheByGuid    = make(map[string]*resource.Space)
 )
 
-func environmentComplete() bool {
+func environmentComplete(diagnostics io.Writer) bool {
 	envComplete := true
 	if apiAddress == "" {
-		fmt.Println("missing envvar : CF_API_ADDR")
+		fmt.Fprintln(diagnostics, "missing envvar : CF_API_ADDR")
 		envComplete = false
 	}
 	if cfUsername == "" {
-		fmt.Println("missing envvar : CF_USERNAME")
+		fmt.Fprintln(diagnostics, "missing envvar : CF_USERNAME")
 		envComplete = false
 	}
 	if cfPassword == "" {
-		fmt.Println("missing envvar : CF_PASSWORD")
+		fmt.Fprintln(diagnostics, "missing envvar : CF_PASSWORD")
 		envComplete = false
 	}
 
 	if serviceOfferingsStr == "" {
-		fmt.Println("missing envvar : SERVICE_OFFERINGS")
+		fmt.Fprintln(diagnostics, "missing envvar : SERVICE_OFFERINGS")
 		envComplete = false
 	} else {
 		for _, serviceOffering := range strings.Split(serviceOfferingsStr, ",") {
@@ -55,16 +58,16 @@ func environmentComplete() bool {
 			}
 		}
 		if len(serviceOfferings) == 0 {
-			fmt.Println("missing envvar : SERVICE_OFFERINGS (no valid offerings after parsing)")
+			fmt.Fprintln(diagnostics, "missing envvar : SERVICE_OFFERINGS (no valid offerings after parsing)")
 			envComplete = false
 		}
 	}
 
 	if envComplete {
-		fmt.Printf("Running with the following options:\n")
-		fmt.Printf(" CF_API_ADDR: %s\n", apiAddress)
-		fmt.Printf(" CF_USERNAME: %s\n", cfUsername)
-		fmt.Printf(" SERVICE_OFFERINGS: %s\n\n", serviceOfferings)
+		fmt.Fprintln(diagnostics, "Running with the following options:")
+		fmt.Fprintf(diagnostics, " CF_API_ADDR: %s\n", apiAddress)
+		fmt.Fprintf(diagnostics, " CF_USERNAME: %s\n", cfUsername)
+		fmt.Fprintf(diagnostics, " SERVICE_OFFERINGS: %s\n\n", serviceOfferings)
 		getCFClient()
 	}
 
@@ -100,17 +103,23 @@ func getCFClient() {
 }
 
 type outputRow struct {
-	offeringName    string
-	serviceInstance string
-	updatedAt       string
-	lastOperation   string
-	orgName         string
-	spaceName       string
-	appName         string
+	OfferingName    string `json:"offering_name"`
+	ServiceInstance string `json:"service_instance"`
+	UpdatedAt       string `json:"updated_at"`
+	LastOperation   string `json:"last_operation"`
+	OrgName         string `json:"org"`
+	SpaceName       string `json:"space"`
+	AppName         string `json:"bound_app"`
 }
 
 func main() {
-	if !environmentComplete() {
+	jsonOutput := flag.Bool("json", false, "write service usage records as a JSON array")
+	flag.Parse()
+	diagnostics := os.Stdout
+	if *jsonOutput {
+		diagnostics = os.Stderr
+	}
+	if !environmentComplete(diagnostics) {
 		os.Exit(8)
 	}
 	servicePlanListOptions := client.ServicePlanListOptions{ListOptions: &client.ListOptions{}, ServiceOfferingNames: client.Filter{Values: serviceOfferings}}
@@ -147,13 +156,13 @@ func main() {
 											log.Printf("failed to get org for guid %s: %s", space.Relationships.Organization.Data.GUID, err)
 										} else {
 											rows = append(rows, outputRow{
-												offeringName:    offeringNameByGuid(servicePlan.Relationships.ServiceOffering.Data.GUID),
-												serviceInstance: serviceInstance.Name,
-												updatedAt:       serviceInstance.UpdatedAt.Format(time.RFC3339),
-												lastOperation:   serviceInstance.LastOperation.UpdatedAt.Format(time.RFC3339),
-												orgName:         org.Name,
-												spaceName:       space.Name,
-												appName:         app.Name,
+												OfferingName:    offeringNameByGuid(servicePlan.Relationships.ServiceOffering.Data.GUID),
+												ServiceInstance: serviceInstance.Name,
+												UpdatedAt:       serviceInstance.UpdatedAt.Format(time.RFC3339),
+												LastOperation:   serviceInstance.LastOperation.UpdatedAt.Format(time.RFC3339),
+												OrgName:         org.Name,
+												SpaceName:       space.Name,
+												AppName:         app.Name,
 											})
 										}
 									}
@@ -167,20 +176,38 @@ func main() {
 
 		// Sort by org, then space, then app
 		sort.Slice(rows, func(i, j int) bool {
-			if rows[i].orgName != rows[j].orgName {
-				return rows[i].orgName < rows[j].orgName
+			if rows[i].OrgName != rows[j].OrgName {
+				return rows[i].OrgName < rows[j].OrgName
 			}
-			if rows[i].spaceName != rows[j].spaceName {
-				return rows[i].spaceName < rows[j].spaceName
+			if rows[i].SpaceName != rows[j].SpaceName {
+				return rows[i].SpaceName < rows[j].SpaceName
 			}
-			return rows[i].appName < rows[j].appName
+			return rows[i].AppName < rows[j].AppName
 		})
 
-		fmt.Printf("%-15s %-60s %-20s %-20s %-30s %-40s %-40s\n", "Offering name", "Service Instance", "Updated At", "Last operation", "Org", "Space", "Bound App")
-		for _, row := range rows {
-			fmt.Printf("%-15s %-60s %-20s %-20s %-30s %-40s %-40s\n", row.offeringName, row.serviceInstance, row.updatedAt, row.lastOperation, row.orgName, row.spaceName, row.appName)
+		if err := writeOutput(os.Stdout, rows, *jsonOutput); err != nil {
+			log.Fatalf("failed to write service usage: %s", err)
 		}
 	}
+}
+
+func writeOutput(w io.Writer, rows []outputRow, jsonOutput bool) error {
+	if jsonOutput {
+		if rows == nil {
+			rows = []outputRow{}
+		}
+		return json.NewEncoder(w).Encode(rows)
+	}
+	const format = "%-15s %-60s %-20s %-20s %-30s %-40s %-40s\n"
+	if _, err := fmt.Fprintf(w, format, "Offering name", "Service Instance", "Updated At", "Last operation", "Org", "Space", "Bound App"); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if _, err := fmt.Fprintf(w, format, row.OfferingName, row.ServiceInstance, row.UpdatedAt, row.LastOperation, row.OrgName, row.SpaceName, row.AppName); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func offeringNameByGuid(offeringGuid string) string {
