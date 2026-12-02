@@ -1,0 +1,303 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/cloudfoundry/go-cfclient/v3/client"
+	"github.com/cloudfoundry/go-cfclient/v3/config"
+	"github.com/cloudfoundry/go-cfclient/v3/resource"
+)
+
+type appTarget struct {
+	app                *resource.App
+	orgName            string
+	spaceName          string
+	currentDropletGUID string
+}
+
+func main() {
+	buildpackName := flag.String("buildpack-name", "", "optional buildpack name to target")
+	buildpackVersion := flag.String("buildpack-version", "", "optional buildpack version to target")
+	orgNameFilter := flag.String("org", "", "optional org name to match")
+	spaceNameFilter := flag.String("space", "", "optional space name to match")
+	appNameFilter := flag.String("app", "", "optional app name to match")
+	concurrency := flag.Int("concurrency", 4, "maximum number of restage goroutines to run in parallel")
+	homeDir := flag.String("home-dir", defaultHomeDir(), "CF home directory (defaults to $HOME)")
+	restart := flag.Bool("restart", false, "restart apps that were running before restaging")
+	flag.Parse()
+
+	if *concurrency < 1 {
+		log.Fatalf("-concurrency must be at least 1, got %d", *concurrency)
+	}
+
+	ctx := context.Background()
+	cfConfig, err := configFromHome(*homeDir)
+	if err != nil {
+		log.Fatalf("failed to create CF config for %s: %v", *homeDir, err)
+	}
+	cfClient, err := client.New(cfConfig)
+	if err != nil {
+		log.Fatalf("failed to create CF client: %v", err)
+	}
+
+	apps, spaces, orgs, err := listTargetApps(ctx, cfClient, *orgNameFilter, *spaceNameFilter, *appNameFilter)
+	if err != nil {
+		log.Fatalf("failed to list apps: %v", err)
+	}
+
+	orgNamesByGUID := map[string]string{}
+	for _, org := range orgs {
+		if org != nil {
+			orgNamesByGUID[org.GUID] = org.Name
+		}
+	}
+	spaceNamesByGUID := map[string]string{}
+	spaceOrgByGUID := map[string]string{}
+	for _, space := range spaces {
+		if space == nil {
+			continue
+		}
+		spaceNamesByGUID[space.GUID] = space.Name
+		if space.Relationships != nil && space.Relationships.Organization != nil && space.Relationships.Organization.Data != nil {
+			spaceOrgByGUID[space.GUID] = space.Relationships.Organization.Data.GUID
+		}
+	}
+
+	candidates := make([]appTarget, 0)
+	for _, app := range apps {
+		if app == nil {
+			continue
+		}
+		spaceGUID := ""
+		if app.Relationships.Space.Data != nil {
+			spaceGUID = app.Relationships.Space.Data.GUID
+		}
+		orgName := orgNamesByGUID[spaceOrgByGUID[spaceGUID]]
+		spaceName := spaceNamesByGUID[spaceGUID]
+		if !matchOptionalTarget(*orgNameFilter, *spaceNameFilter, *appNameFilter, orgName, spaceName, app.Name) {
+			continue
+		}
+
+		currentDropletGUID, _, currentBuildpackVersion, found, err := currentBuildpackVersion(ctx, cfClient, app, *buildpackName)
+		if err != nil {
+			log.Printf("warning: unable to determine buildpack for org=%s space=%s app=%s: %v", orgName, spaceName, app.Name, err)
+			continue
+		}
+		if !found {
+			log.Printf("skip org=%s space=%s app=%s: current droplet does not report buildpack %q", orgName, spaceName, app.Name, *buildpackName)
+			continue
+		}
+		if strings.TrimSpace(*buildpackVersion) != "" &&
+			strings.TrimSpace(currentBuildpackVersion) == strings.TrimSpace(*buildpackVersion) {
+			log.Printf("skip org=%s space=%s app=%s: buildpack %q is already version %q", orgName, spaceName, app.Name, *buildpackName, *buildpackVersion)
+			continue
+		}
+		candidates = append(candidates, appTarget{
+			app:                app,
+			orgName:            orgName,
+			spaceName:          spaceName,
+			currentDropletGUID: currentDropletGUID,
+		})
+	}
+
+	if len(candidates) == 0 {
+		log.Printf("no apps matched buildpack %q and need a restage to reach version %q", *buildpackName, *buildpackVersion)
+		return
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].orgName == candidates[j].orgName {
+			if candidates[i].spaceName == candidates[j].spaceName {
+				return candidates[i].app.Name < candidates[j].app.Name
+			}
+			return candidates[i].spaceName < candidates[j].spaceName
+		}
+		return candidates[i].orgName < candidates[j].orgName
+	})
+
+	log.Printf("restaging %d apps matching buildpack %q and needing version %q with concurrency=%d", len(candidates), *buildpackName, *buildpackVersion, *concurrency)
+
+	jobs := make(chan appTarget)
+	var wg sync.WaitGroup
+	var successfulRestages int32
+	for i := 0; i < *concurrency; i++ {
+		wg.Go(func() {
+			for job := range jobs {
+				if err := restageApp(successfulRestages, ctx, cfClient, job.app, job.orgName, job.spaceName, job.currentDropletGUID, *buildpackName, *buildpackVersion, *restart); err != nil {
+					log.Printf("failed restage org=%s space=%s app=%s: %v", job.orgName, job.spaceName, job.app.Name, err)
+					continue
+				}
+				atomic.AddInt32(&successfulRestages, 1)
+			}
+		})
+	}
+
+	for _, candidate := range candidates {
+		//log.Printf("queued org=%s space=%s app=%s for restage", candidate.orgName, candidate.spaceName, candidate.app.Name)
+		jobs <- candidate
+	}
+	close(jobs)
+	wg.Wait()
+
+	log.Printf("completed restage scan for buildpack %q version %q: %d restages performed", *buildpackName, *buildpackVersion, atomic.LoadInt32(&successfulRestages))
+}
+
+func listTargetApps(ctx context.Context, cfClient *client.Client, orgFilter, spaceFilter, appFilter string) ([]*resource.App, []*resource.Space, []*resource.Organization, error) {
+	opts := client.NewAppListOptions()
+	if strings.TrimSpace(appFilter) != "" {
+		opts.Names.EqualTo(appFilter)
+	}
+	if strings.TrimSpace(orgFilter) != "" {
+		orgOpts := client.NewOrganizationListOptions()
+		orgOpts.Names.EqualTo(orgFilter)
+		orgs, err := cfClient.Organizations.ListAll(ctx, orgOpts)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("resolve org %q: %w", orgFilter, err)
+		}
+		if len(orgs) == 0 {
+			return nil, nil, nil, nil
+		}
+		orgGUIDs := make([]string, 0, len(orgs))
+		for _, org := range orgs {
+			orgGUIDs = append(orgGUIDs, org.GUID)
+		}
+		opts.OrganizationGUIDs.EqualTo(orgGUIDs...)
+	}
+	if strings.TrimSpace(spaceFilter) != "" {
+		spaceOpts := client.NewSpaceListOptions()
+		spaceOpts.Names.EqualTo(spaceFilter)
+		spaceOpts.OrganizationGUIDs = opts.OrganizationGUIDs
+		spaces, err := cfClient.Spaces.ListAll(ctx, spaceOpts)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("resolve space %q: %w", spaceFilter, err)
+		}
+		if len(spaces) == 0 {
+			return nil, nil, nil, nil
+		}
+		spaceGUIDs := make([]string, 0, len(spaces))
+		for _, space := range spaces {
+			spaceGUIDs = append(spaceGUIDs, space.GUID)
+		}
+		opts.SpaceGUIDs.EqualTo(spaceGUIDs...)
+	}
+	return cfClient.Applications.ListIncludeSpacesAndOrganizationsAll(ctx, opts)
+}
+
+func matchOptionalTarget(orgFilter, spaceFilter, appFilter, orgName, spaceName, appName string) bool {
+	if strings.TrimSpace(orgFilter) != "" && !strings.EqualFold(orgName, orgFilter) {
+		return false
+	}
+	if strings.TrimSpace(spaceFilter) != "" && !strings.EqualFold(spaceName, spaceFilter) {
+		return false
+	}
+	if strings.TrimSpace(appFilter) != "" && !strings.EqualFold(appName, appFilter) {
+		return false
+	}
+	return true
+}
+
+func defaultHomeDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "."
+	}
+	return home
+}
+
+func configFromHome(homeDir string) (*config.Config, error) {
+	if cfHome := os.Getenv("CF_HOME"); cfHome != "" {
+		return config.NewFromCFHomeDir(cfHome)
+	}
+	return config.NewFromCFHomeDir(homeDir)
+}
+
+func currentBuildpackVersion(ctx context.Context, cfClient *client.Client, app *resource.App, buildpackName string) (string, string, string, bool, error) {
+	droplet, err := cfClient.Droplets.GetCurrentForApp(ctx, app.GUID)
+	if err != nil {
+		if strings.Contains(err.Error(), "404") || strings.Contains(strings.ToLower(err.Error()), "not found") {
+			return "", "", "", false, nil
+		}
+		return "", "", "", false, fmt.Errorf("get current droplet for app %s: %w", app.Name, err)
+	}
+	for _, bp := range droplet.Buildpacks {
+		name := strings.TrimSpace(bp.Name)
+		buildpackReported := strings.TrimSpace(bp.BuildpackName)
+		if name == "" {
+			name = buildpackReported
+		}
+		if buildpackReported == "" {
+			buildpackReported = name
+		}
+		if strings.TrimSpace(buildpackName) == "" ||
+			strings.EqualFold(name, buildpackName) ||
+			strings.EqualFold(buildpackReported, buildpackName) {
+			return droplet.GUID, name, bp.Version, true, nil
+		}
+	}
+	return droplet.GUID, "", "", false, nil
+}
+
+func restageApp(successfulRestages int32, ctx context.Context, cfClient *client.Client, app *resource.App, orgName, spaceName, currentDropletGUID, buildpackName, buildpackVersion string, restart bool) error {
+	log.Printf("restaging org=%s space=%s app=%s current-droplet-guid=%s buildpack=%s desired-version=%s", orgName, spaceName, app.Name, currentDropletGUID, buildpackName, buildpackVersion)
+
+	readyPackageOpts := client.NewPackageListOptions()
+	readyPackageOpts.States.EqualTo(string(resource.PackageStateReady))
+	readyPackageOpts.OrderBy = "-created_at"
+	pkgs, _, err := cfClient.Packages.ListForApp(ctx, app.GUID, readyPackageOpts)
+	if err != nil {
+		return fmt.Errorf("list READY packages for app %s: %w", app.Name, err)
+	}
+	if len(pkgs) == 0 {
+		return fmt.Errorf("app %s has no READY package to restage from", app.Name)
+	}
+	newestPackage := pkgs[0]
+	//log.Printf("selected READY package guid=%s for app=%s", newestPackage.GUID, app.Name)
+
+	build, err := cfClient.Builds.Create(ctx, resource.NewBuildCreate(newestPackage.GUID))
+	if err != nil {
+		return fmt.Errorf("create build for app %s from package %s: %w", app.Name, newestPackage.GUID, err)
+	}
+	//log.Printf("created build guid=%s for app=%s", build.GUID, app.Name)
+
+	pollOpts := client.NewPollingOptions()
+	pollOpts.Timeout = 30 * time.Minute
+	pollOpts.CheckInterval = 10 * time.Second
+	if err := cfClient.Builds.PollStaged(ctx, build.GUID, pollOpts); err != nil {
+		return fmt.Errorf("build %s for app %s did not stage successfully: %w", build.GUID, app.Name, err)
+	}
+	stagedBuild, err := cfClient.Builds.Get(ctx, build.GUID)
+	if err != nil {
+		return fmt.Errorf("get staged build %s for app %s: %w", build.GUID, app.Name, err)
+	}
+	if stagedBuild.Droplet == nil || stagedBuild.Droplet.GUID == "" {
+		return fmt.Errorf("build %s for app %s has no resulting droplet", build.GUID, app.Name)
+	}
+	//log.Printf("staged build guid=%s produced droplet guid=%s for app=%s", stagedBuild.GUID, stagedBuild.Droplet.GUID, app.Name)
+
+	if _, err := cfClient.Droplets.SetCurrentAssociationForApp(ctx, app.GUID, stagedBuild.Droplet.GUID); err != nil {
+		return fmt.Errorf("set current droplet for app %s to %s: %w", app.Name, stagedBuild.Droplet.GUID, err)
+	}
+	//log.Printf("mapped current droplet=%s for app=%s", stagedBuild.Droplet.GUID, app.Name)
+	if restart && (strings.EqualFold(app.State, "STARTED") || strings.EqualFold(app.State, "RUNNING")) {
+		if _, err := cfClient.Applications.Restart(ctx, app.GUID); err != nil {
+			return fmt.Errorf("restart app %s failed after restaging: %w", app.Name, err)
+		}
+		log.Printf("restarted app=%s because it was in state %s before restaging", app.Name, app.State)
+	}
+	log.Printf("%d - completed restage org=%s space=%s app=%s", successfulRestages, orgName, spaceName, app.Name)
+	return nil
+}
+
+func init() {
+	log.SetFlags(log.LstdFlags)
+	log.SetOutput(os.Stdout)
+}
