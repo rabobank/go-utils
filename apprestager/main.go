@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -24,6 +25,11 @@ type appTarget struct {
 	currentDropletGUID string
 }
 
+func init() {
+	log.SetFlags(log.LstdFlags)
+	log.SetOutput(os.Stdout)
+}
+
 func main() {
 	buildpackName := flag.String("buildpack-name", "", "optional buildpack name to target")
 	buildpackVersion := flag.String("buildpack-version", "", "optional buildpack version to target")
@@ -33,10 +39,14 @@ func main() {
 	concurrency := flag.Int("concurrency", 4, "maximum number of restage goroutines to run in parallel")
 	homeDir := flag.String("home-dir", defaultHomeDir(), "CF home directory (defaults to $HOME)")
 	restart := flag.Bool("restart", false, "restart apps that were running before restaging")
+	deploymentTimeout := flag.Duration("deploymentTimeout", 3*time.Minute, "maximum time without rolling deployment health progress (e.g. 3m)")
 	flag.Parse()
 
 	if *concurrency < 1 {
 		log.Fatalf("-concurrency must be at least 1, got %d", *concurrency)
+	}
+	if *deploymentTimeout <= 0 {
+		log.Fatalf("-deploymentTimeout must be positive, got %s", *deploymentTimeout)
 	}
 
 	ctx := context.Background()
@@ -132,7 +142,7 @@ func main() {
 	for i := 0; i < *concurrency; i++ {
 		wg.Go(func() {
 			for job := range jobs {
-				if err := restageApp(successfulRestages, ctx, cfClient, job.app, job.orgName, job.spaceName, job.currentDropletGUID, *buildpackName, *buildpackVersion, *restart); err != nil {
+				if err := restageApp(successfulRestages, ctx, cfClient, job.app, job.orgName, job.spaceName, job.currentDropletGUID, *buildpackName, *buildpackVersion, *restart, *deploymentTimeout); err != nil {
 					log.Printf("failed restage org=%s space=%s app=%s: %v", job.orgName, job.spaceName, job.app.Name, err)
 					continue
 				}
@@ -246,7 +256,7 @@ func currentBuildpackVersion(ctx context.Context, cfClient *client.Client, app *
 	return droplet.GUID, "", "", false, nil
 }
 
-func restageApp(successfulRestages int32, ctx context.Context, cfClient *client.Client, app *resource.App, orgName, spaceName, currentDropletGUID, buildpackName, buildpackVersion string, restart bool) error {
+func restageApp(successfulRestages int32, ctx context.Context, cfClient *client.Client, app *resource.App, orgName, spaceName, currentDropletGUID, buildpackName, buildpackVersion string, restart bool, deploymentTimeout time.Duration) error {
 	log.Printf("restaging org=%s space=%s app=%s current-droplet-guid=%s buildpack=%s desired-version=%s", orgName, spaceName, app.Name, currentDropletGUID, buildpackName, buildpackVersion)
 
 	readyPackageOpts := client.NewPackageListOptions()
@@ -283,21 +293,96 @@ func restageApp(successfulRestages int32, ctx context.Context, cfClient *client.
 	}
 	//log.Printf("staged build guid=%s produced droplet guid=%s for app=%s", stagedBuild.GUID, stagedBuild.Droplet.GUID, app.Name)
 
-	if _, err := cfClient.Droplets.SetCurrentAssociationForApp(ctx, app.GUID, stagedBuild.Droplet.GUID); err != nil {
-		return fmt.Errorf("set current droplet for app %s to %s: %w", app.Name, stagedBuild.Droplet.GUID, err)
-	}
-	//log.Printf("mapped current droplet=%s for app=%s", stagedBuild.Droplet.GUID, app.Name)
 	if restart && (strings.EqualFold(app.State, "STARTED") || strings.EqualFold(app.State, "RUNNING")) {
-		if _, err := cfClient.Applications.Restart(ctx, app.GUID); err != nil {
-			return fmt.Errorf("restart app %s failed after restaging: %w", app.Name, err)
+		if err := rollingRestart(ctx, cfClient, app.GUID, stagedBuild.Droplet.GUID, deploymentTimeout); err != nil {
+			return fmt.Errorf("rolling restart app %s failed after restaging: %w", app.Name, err)
 		}
 		log.Printf("restarted app=%s because it was in state %s before restaging", app.Name, app.State)
+	} else if _, err := cfClient.Droplets.SetCurrentAssociationForApp(ctx, app.GUID, stagedBuild.Droplet.GUID); err != nil {
+		return fmt.Errorf("set current droplet for app %s to %s: %w", app.Name, stagedBuild.Droplet.GUID, err)
 	}
 	log.Printf("%d - completed restage org=%s space=%s app=%s", successfulRestages, orgName, spaceName, app.Name)
 	return nil
 }
 
-func init() {
-	log.SetFlags(log.LstdFlags)
-	log.SetOutput(os.Stdout)
+func rollingRestart(ctx context.Context, cfClient *client.Client, appGUID, dropletGUID string, timeout time.Duration) error {
+	if timeout <= 0 {
+		return fmt.Errorf("deployment timeout must be positive, got %s", timeout)
+	}
+	maxInFlight := 1
+	create := resource.NewDeploymentCreate(appGUID)
+	create.Droplet = &resource.Relationship{GUID: dropletGUID}
+	create.Strategy = "rolling"
+	create.Options = &resource.DeploymentOptions{MaxInFlight: &maxInFlight}
+	deployment, err := cfClient.Deployments.Create(ctx, create)
+	if err != nil {
+		return fmt.Errorf("create deployment: %w", err)
+	}
+	if deployment.GUID == "" {
+		return errors.New("created deployment has no GUID")
+	}
+	deploymentGUID := deployment.GUID
+
+	deadline := time.Now().Add(timeout)
+	var lastHealthy *time.Time
+	if deployment.Status.Details != nil {
+		lastHealthy = deployment.Status.Details.LastSuccessfulHealthcheck
+	}
+	interval := max(time.Nanosecond, min(5*time.Second, timeout/4))
+	for {
+		if deployment.Status.Value == "FINALIZED" {
+			if deployment.Status.Reason == "DEPLOYED" {
+				return nil
+			}
+			return fmt.Errorf("deployment %s finalized with reason %s", deployment.GUID, deployment.Status.Reason)
+		}
+		if deployment.Status.Value != "ACTIVE" {
+			return fmt.Errorf("deployment %s has unexpected status %q (reason %q)", deployment.GUID, deployment.Status.Value, deployment.Status.Reason)
+		}
+		wait := min(interval, time.Until(deadline))
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return fmt.Errorf("wait for deployment %s: %w", deployment.GUID, ctx.Err())
+			case <-timer.C:
+			}
+		}
+
+		pollCtx, cancel := context.WithDeadline(ctx, deadline)
+		deployment, err = cfClient.Deployments.Get(pollCtx, deploymentGUID)
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("wait for deployment: %w", ctx.Err())
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				return fmt.Errorf("get deployment: %w", err)
+			}
+			if time.Until(deadline) > 0 {
+				return fmt.Errorf("get deployment: %w", err)
+			}
+		} else {
+			if deployment.Status.Value == "FINALIZED" {
+				continue
+			}
+			if deployment.Status.Details != nil && deployment.Status.Details.LastSuccessfulHealthcheck != nil {
+				healthy := deployment.Status.Details.LastSuccessfulHealthcheck
+				if lastHealthy != nil && healthy.After(*lastHealthy) {
+					deadline = time.Now().Add(timeout)
+				}
+				lastHealthy = healthy
+			}
+		}
+		if time.Until(deadline) <= 0 {
+			cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			cancelErr := cfClient.Deployments.Cancel(cancelCtx, deploymentGUID)
+			cancel()
+			if cancelErr != nil {
+				return fmt.Errorf("deployment health progress timed out after %s; cancel deployment failed: %w", timeout, cancelErr)
+			}
+			return fmt.Errorf("deployment health progress timed out after %s; deployment cancellation requested", timeout)
+		}
+	}
 }

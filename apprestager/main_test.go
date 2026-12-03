@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,9 +11,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cloudfoundry/go-cfclient/v3/client"
 	"github.com/cloudfoundry/go-cfclient/v3/config"
+	"github.com/cloudfoundry/go-cfclient/v3/resource"
 )
 
 const (
@@ -24,6 +27,170 @@ const (
 type expectedRequest struct {
 	path, query, response string
 	status                int
+}
+
+func TestRollingRestart(t *testing.T) {
+	const timeout = 200 * time.Millisecond
+	for _, tt := range []struct {
+		name        string
+		mode        string
+		wantErr     string
+		wantCancel  bool
+		minDuration time.Duration
+	}{
+		{name: "deployed", mode: "deployed"},
+		{name: "progress extends timeout", mode: "progress", minDuration: timeout},
+		{name: "no progress", mode: "timeout", wantErr: "timed out", wantCancel: true},
+		{name: "stalled poll", mode: "stalled poll", wantErr: "timed out", wantCancel: true},
+		{name: "cancel failure", mode: "cancel error", wantErr: "cancel deployment", wantCancel: true},
+		{name: "finalized canceled", mode: "canceled", wantErr: "CANCELED"},
+		{name: "finalized superseded", mode: "superseded", wantErr: "SUPERSEDED"},
+		{name: "create failure", mode: "create error", wantErr: "create deployment"},
+		{name: "poll failure", mode: "poll error", wantErr: "get deployment"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var start time.Time
+			var canceled atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.URL.Path == "/":
+					fmt.Fprintf(w, `{"links":{"uaa":{"href":%q},"login":{"href":%q}}}`, "http://"+r.Host, "http://"+r.Host)
+				case r.URL.Path == "/oauth/token":
+					fmt.Fprint(w, `{"access_token":"test-token","token_type":"bearer","expires_in":3600}`)
+				case r.Method == http.MethodPost && r.URL.Path == "/v3/deployments":
+					var create resource.DeploymentCreate
+					if err := json.NewDecoder(r.Body).Decode(&create); err != nil {
+						t.Errorf("decode deployment request: %v", err)
+					}
+					if create.Relationships.App.Data == nil || create.Relationships.App.Data.GUID != "app-1" ||
+						create.Droplet == nil || create.Droplet.GUID != "new-droplet" ||
+						create.Strategy != "rolling" || create.Options == nil ||
+						create.Options.MaxInFlight == nil || *create.Options.MaxInFlight != 1 {
+						t.Errorf("unexpected deployment request: %+v", create)
+					}
+					if tt.mode == "create error" {
+						http.Error(w, "create failed", http.StatusInternalServerError)
+						return
+					}
+					start = time.Now()
+					fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"ACTIVE","reason":"DEPLOYING","details":{"last_successful_healthcheck":"2026-01-01T00:00:00Z"}}}`)
+				case r.Method == http.MethodGet && r.URL.Path == "/v3/deployments/deployment-1":
+					switch tt.mode {
+					case "stalled poll":
+						<-r.Context().Done()
+					case "poll error":
+						http.Error(w, "poll failed", http.StatusInternalServerError)
+					case "deployed":
+						fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"FINALIZED","reason":"DEPLOYED"}}`)
+					case "canceled", "superseded":
+						fmt.Fprintf(w, `{"guid":"deployment-1","status":{"value":"FINALIZED","reason":%q}}`, strings.ToUpper(tt.mode))
+					case "progress":
+						if time.Since(start) >= timeout+timeout/4 {
+							fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"FINALIZED","reason":"DEPLOYED"}}`)
+						} else if time.Since(start) >= timeout/2 {
+							fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"ACTIVE","reason":"DEPLOYING","details":{"last_successful_healthcheck":"2026-01-01T00:00:01Z"}}}`)
+						} else {
+							fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"ACTIVE","reason":"DEPLOYING","details":{"last_successful_healthcheck":"2026-01-01T00:00:00Z"}}}`)
+						}
+					default:
+						fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"ACTIVE","reason":"DEPLOYING","details":{"last_successful_healthcheck":"2026-01-01T00:00:00Z"}}}`)
+					}
+				case r.Method == http.MethodPost && r.URL.Path == "/v3/deployments/deployment-1/actions/cancel":
+					canceled.Store(true)
+					if tt.mode == "cancel error" {
+						http.Error(w, "cancel failed", http.StatusInternalServerError)
+					} else {
+						fmt.Fprint(w, `{}`)
+					}
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			cfg, err := config.New(server.URL, config.ClientCredentials("test-client", "test-secret"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfClient, err := client.New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = rollingRestart(context.Background(), cfClient, "app-1", "new-droplet", timeout)
+			if tt.wantErr == "" && err != nil || tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)) {
+				t.Fatalf("error = %v, want %q", err, tt.wantErr)
+			}
+			if canceled.Load() != tt.wantCancel {
+				t.Errorf("canceled = %v, want %v", canceled.Load(), tt.wantCancel)
+			}
+			if tt.minDuration > 0 && time.Since(start) < tt.minDuration {
+				t.Errorf("deployment completed before %s", tt.minDuration)
+			}
+		})
+	}
+}
+
+func TestRestageAppDropletHandling(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		state       string
+		restart     bool
+		wantRolling bool
+	}{
+		{name: "running restart", state: "STARTED", restart: true, wantRolling: true},
+		{name: "running without restart", state: "STARTED"},
+		{name: "stopped with restart", state: "STOPPED", restart: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var associated, deployed atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.URL.Path == "/":
+					fmt.Fprintf(w, `{"links":{"uaa":{"href":%q},"login":{"href":%q}}}`, "http://"+r.Host, "http://"+r.Host)
+				case r.URL.Path == "/oauth/token":
+					fmt.Fprint(w, `{"access_token":"test-token","token_type":"bearer","expires_in":3600}`)
+				case r.Method == http.MethodGet && r.URL.Path == "/v3/apps/app-1/packages":
+					fmt.Fprint(w, `{"resources":[{"guid":"package-1","type":"bits","data":{}}]}`)
+				case r.Method == http.MethodPost && r.URL.Path == "/v3/builds":
+					fmt.Fprint(w, `{"guid":"build-1"}`)
+				case r.Method == http.MethodGet && r.URL.Path == "/v3/builds/build-1":
+					fmt.Fprint(w, `{"guid":"build-1","state":"STAGED","droplet":{"guid":"new-droplet"}}`)
+				case r.Method == http.MethodPatch && r.URL.Path == "/v3/apps/app-1/relationships/current_droplet":
+					associated.Store(true)
+					fmt.Fprint(w, `{"data":{"guid":"new-droplet"}}`)
+				case r.Method == http.MethodPost && r.URL.Path == "/v3/deployments":
+					deployed.Store(true)
+					var create resource.DeploymentCreate
+					if err := json.NewDecoder(r.Body).Decode(&create); err != nil || create.Droplet == nil || create.Droplet.GUID != "new-droplet" {
+						t.Errorf("unexpected deployment droplet: %+v, error: %v", create.Droplet, err)
+					}
+					fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"FINALIZED","reason":"DEPLOYED"}}`)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			cfg, err := config.New(server.URL, config.ClientCredentials("test-client", "test-secret"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfClient, err := client.New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = restageApp(0, context.Background(), cfClient, &resource.App{Resource: resource.Resource{GUID: "app-1"}, Name: "app", State: tt.state}, "org", "space", "old-droplet", "", "", tt.restart, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if deployed.Load() != tt.wantRolling || associated.Load() == tt.wantRolling {
+				t.Errorf("deployed = %v, associated = %v, want rolling = %v", deployed.Load(), associated.Load(), tt.wantRolling)
+			}
+		})
+	}
 }
 
 func targetTestClient(t *testing.T, requests []expectedRequest) *client.Client {
