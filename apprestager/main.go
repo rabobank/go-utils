@@ -52,6 +52,9 @@ func main() {
 	deploymentTimeout := flag.Duration("deploymentTimeout", 3*time.Minute, "maximum time without rolling deployment health progress (e.g. 3m)")
 	flag.Parse()
 
+	if err := applyEnvDefaults(flag.CommandLine, os.LookupEnv); err != nil {
+		log.Fatal(err)
+	}
 	if *concurrency < 1 {
 		log.Fatalf("-concurrency must be at least 1, got %d", *concurrency)
 	}
@@ -206,6 +209,35 @@ func main() {
 	wg.Wait()
 
 	log.Printf("completed restage scan for buildpack %q version %q: %d restages performed", *buildpackName, *buildpackVersion, atomic.LoadInt32(&successfulRestages))
+}
+
+func applyEnvDefaults(flags *flag.FlagSet, lookupEnv func(string) (string, bool)) error {
+	explicit := make(map[string]bool)
+	flags.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+	for _, setting := range []struct {
+		flagName string
+		envName  string
+	}{
+		{"buildpack-name", "APPRESTAGER_BUILDPACK_NAME"},
+		{"buildpack-version", "APPRESTAGER_BUILDPACK_VERSION"},
+		{"org", "APPRESTAGER_ORG"},
+		{"space", "APPRESTAGER_SPACE"},
+		{"app", "APPRESTAGER_APP"},
+		{"concurrency", "APPRESTAGER_CONCURRENCY"},
+		{"home-dir", "APPRESTAGER_HOME_DIR"},
+		{"restart", "APPRESTAGER_RESTART"},
+		{"deploymentTimeout", "APPRESTAGER_DEPLOYMENT_TIMEOUT"},
+	} {
+		if explicit[setting.flagName] {
+			continue
+		}
+		if value, ok := lookupEnv(setting.envName); ok {
+			if err := flags.Set(setting.flagName, value); err != nil {
+				return fmt.Errorf("invalid %s: %w", setting.envName, err)
+			}
+		}
+	}
+	return nil
 }
 
 func (lookup buildpackVersionLookup) currentBuildpackVersions() (map[string]string, error) {

@@ -33,6 +33,89 @@ type expectedRequest struct {
 	status                int
 }
 
+func TestApplyEnvDefaults(t *testing.T) {
+	newFlags := func(t *testing.T, args ...string) *flag.FlagSet {
+		t.Helper()
+		flags := flag.NewFlagSet("test", flag.ContinueOnError)
+		flags.String("buildpack-name", "", "")
+		flags.String("buildpack-version", "", "")
+		flags.String("org", "", "")
+		flags.String("space", "", "")
+		flags.String("app", "", "")
+		flags.Int("concurrency", 4, "")
+		flags.String("home-dir", "/default", "")
+		flags.Bool("restart", false, "")
+		flags.Duration("deploymentTimeout", 3*time.Minute, "")
+		if err := flags.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		return flags
+	}
+	t.Run("all settings", func(t *testing.T) {
+		flags := newFlags(t)
+		env := map[string]string{
+			"APPRESTAGER_BUILDPACK_NAME":     "java_buildpack",
+			"APPRESTAGER_BUILDPACK_VERSION":  "current",
+			"APPRESTAGER_ORG":                "org",
+			"APPRESTAGER_SPACE":              "space",
+			"APPRESTAGER_APP":                "app",
+			"APPRESTAGER_CONCURRENCY":        "7",
+			"APPRESTAGER_HOME_DIR":           "/cf-home",
+			"APPRESTAGER_RESTART":            "true",
+			"APPRESTAGER_DEPLOYMENT_TIMEOUT": "5m",
+		}
+		if err := applyEnvDefaults(flags, func(key string) (string, bool) { value, ok := env[key]; return value, ok }); err != nil {
+			t.Fatal(err)
+		}
+		for name, want := range map[string]string{
+			"buildpack-name": "java_buildpack", "buildpack-version": "current", "org": "org",
+			"space": "space", "app": "app", "concurrency": "7", "home-dir": "/cf-home",
+			"restart": "true", "deploymentTimeout": "5m0s",
+		} {
+			if got := flags.Lookup(name).Value.String(); got != want {
+				t.Errorf("%s = %q, want %q", name, got, want)
+			}
+		}
+	})
+	t.Run("explicit flags override environment", func(t *testing.T) {
+		flags := newFlags(t, "-buildpack-name=", "-concurrency=2", "-restart=false", "-deploymentTimeout=1m")
+		env := map[string]string{
+			"APPRESTAGER_BUILDPACK_NAME": "java", "APPRESTAGER_CONCURRENCY": "invalid",
+			"APPRESTAGER_RESTART": "true", "APPRESTAGER_DEPLOYMENT_TIMEOUT": "5m",
+		}
+		if err := applyEnvDefaults(flags, func(key string) (string, bool) { value, ok := env[key]; return value, ok }); err != nil {
+			t.Fatal(err)
+		}
+		for name, want := range map[string]string{
+			"buildpack-name": "", "concurrency": "2", "restart": "false", "deploymentTimeout": "1m0s",
+		} {
+			if got := flags.Lookup(name).Value.String(); got != want {
+				t.Errorf("%s = %q, want %q", name, got, want)
+			}
+		}
+	})
+	t.Run("unset values retain defaults", func(t *testing.T) {
+		flags := newFlags(t)
+		if err := applyEnvDefaults(flags, func(string) (string, bool) { return "", false }); err != nil {
+			t.Fatal(err)
+		}
+		for name, want := range map[string]string{"concurrency": "4", "home-dir": "/default", "restart": "false", "deploymentTimeout": "3m0s"} {
+			if got := flags.Lookup(name).Value.String(); got != want {
+				t.Errorf("%s = %q, want %q", name, got, want)
+			}
+		}
+	})
+	for _, key := range []string{"APPRESTAGER_CONCURRENCY", "APPRESTAGER_RESTART", "APPRESTAGER_DEPLOYMENT_TIMEOUT"} {
+		t.Run("invalid "+key, func(t *testing.T) {
+			flags := newFlags(t)
+			err := applyEnvDefaults(flags, func(name string) (string, bool) { return "invalid", name == key })
+			if err == nil || !strings.Contains(err.Error(), key) {
+				t.Fatalf("error = %v, want invalid %s", err, key)
+			}
+		})
+	}
+}
+
 func TestCurrentBuildpackVersions(t *testing.T) {
 	cfClient := targetTestClient(t, []expectedRequest{
 		{
@@ -146,7 +229,10 @@ func TestOutdatedCurrentBuildpack(t *testing.T) {
 func TestMainCurrentBuildpacks(t *testing.T) {
 	if os.Getenv("APPRESTAGER_TEST_MAIN") == "1" {
 		flag.CommandLine = flag.NewFlagSet("apprestager", flag.ExitOnError)
-		os.Args = []string{"apprestager", "-buildpack-version=current"}
+		os.Args = []string{"apprestager"}
+		if os.Getenv("APPRESTAGER_TEST_USE_ENV") != "1" {
+			os.Args = append(os.Args, "-buildpack-version=current")
+		}
 		if name := os.Getenv("APPRESTAGER_TEST_NAME"); name != "" {
 			os.Args = append(os.Args, "-buildpack-name="+name)
 		}
@@ -194,24 +280,32 @@ func TestMainCurrentBuildpacks(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
 		buildpack string
+		useEnv    bool
 		want      []string
 		wantErr   bool
 	}{
 		{
 			name: "all buildpacks",
-			want: []string{"restaging 2 apps", "app=java-old", "buildpack=java_buildpack desired-version=5.1.4",
-				"app=ruby-old", "buildpack=ruby_buildpack desired-version=2.0.0"},
+			want: []string{"restaging 2 apps", "restaging //java-old", "buildpack=java_buildpack desired-version=5.1.4",
+				"restaging //ruby-old", "buildpack=ruby_buildpack desired-version=2.0.0"},
+		},
+		{
+			name: "environment version", useEnv: true,
+			want: []string{"restaging 2 apps", "buildpack=java_buildpack desired-version=5.1.4", "buildpack=ruby_buildpack desired-version=2.0.0"},
 		},
 		{
 			name: "named buildpack", buildpack: "java_buildpack",
 			want: []string{`resolved current version of buildpack "java_buildpack" to "5.1.4"`,
-				"restaging 1 apps", "app=java-old", "buildpack=java_buildpack desired-version=5.1.4"},
+				"restaging 1 apps", "restaging //java-old", "buildpack=java_buildpack desired-version=5.1.4"},
 		},
 		{name: "unknown buildpack", buildpack: "missing", want: []string{"no unambiguous current version found"}, wantErr: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "-test.run=^TestMainCurrentBuildpacks$")
 			cmd.Env = append(os.Environ(), "APPRESTAGER_TEST_MAIN=1", "APPRESTAGER_TEST_NAME="+tt.buildpack, "CF_HOME="+home, "CF_USERNAME=test-user", "CF_PASSWORD=test-password")
+			if tt.useEnv {
+				cmd.Env = append(cmd.Env, "APPRESTAGER_TEST_USE_ENV=1", "APPRESTAGER_BUILDPACK_VERSION=current")
+			}
 			output, err := cmd.CombinedOutput()
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("run apprestager: %v\n%s", err, output)
@@ -221,7 +315,7 @@ func TestMainCurrentBuildpacks(t *testing.T) {
 					t.Errorf("output missing %q:\n%s", want, output)
 				}
 			}
-			if strings.Contains(string(output), "restaging org= space= app=current") {
+			if strings.Contains(string(output), "restaging //current ") {
 				t.Errorf("current app should not be restaged:\n%s", output)
 			}
 		})
