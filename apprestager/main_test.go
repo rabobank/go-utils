@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -37,13 +36,15 @@ func TestApplyEnvDefaults(t *testing.T) {
 	newFlags := func(t *testing.T, args ...string) *flag.FlagSet {
 		t.Helper()
 		flags := flag.NewFlagSet("test", flag.ContinueOnError)
+		flags.String("cf-api-addr", "", "")
+		flags.String("cf-user", "", "")
+		flags.String("cf-password", "", "")
 		flags.String("buildpack-name", "", "")
 		flags.String("buildpack-version", "", "")
 		flags.String("org", "", "")
 		flags.String("space", "", "")
 		flags.String("app", "", "")
 		flags.Int("concurrency", 4, "")
-		flags.String("home-dir", "/default", "")
 		flags.Bool("restart", false, "")
 		flags.Duration("deploymentTimeout", 3*time.Minute, "")
 		if err := flags.Parse(args); err != nil {
@@ -54,13 +55,15 @@ func TestApplyEnvDefaults(t *testing.T) {
 	t.Run("all settings", func(t *testing.T) {
 		flags := newFlags(t)
 		env := map[string]string{
+			"CF_API_ADDR":                    "https://api.example.test",
+			"CF_USER":                        "test-user",
+			"CF_PASSWORD":                    "test-password",
 			"APPRESTAGER_BUILDPACK_NAME":     "java_buildpack",
 			"APPRESTAGER_BUILDPACK_VERSION":  "current",
 			"APPRESTAGER_ORG":                "org",
 			"APPRESTAGER_SPACE":              "space",
 			"APPRESTAGER_APP":                "app",
 			"APPRESTAGER_CONCURRENCY":        "7",
-			"APPRESTAGER_HOME_DIR":           "/cf-home",
 			"APPRESTAGER_RESTART":            "true",
 			"APPRESTAGER_DEPLOYMENT_TIMEOUT": "5m",
 		}
@@ -68,8 +71,9 @@ func TestApplyEnvDefaults(t *testing.T) {
 			t.Fatal(err)
 		}
 		for name, want := range map[string]string{
+			"cf-api-addr": "https://api.example.test", "cf-user": "test-user", "cf-password": "test-password",
 			"buildpack-name": "java_buildpack", "buildpack-version": "current", "org": "org",
-			"space": "space", "app": "app", "concurrency": "7", "home-dir": "/cf-home",
+			"space": "space", "app": "app", "concurrency": "7",
 			"restart": "true", "deploymentTimeout": "5m0s",
 		} {
 			if got := flags.Lookup(name).Value.String(); got != want {
@@ -78,8 +82,9 @@ func TestApplyEnvDefaults(t *testing.T) {
 		}
 	})
 	t.Run("explicit flags override environment", func(t *testing.T) {
-		flags := newFlags(t, "-buildpack-name=", "-concurrency=2", "-restart=false", "-deploymentTimeout=1m")
+		flags := newFlags(t, "-cf-api-addr=https://cli.example.test", "-cf-user=cli-user", "-cf-password=cli-password", "-buildpack-name=", "-concurrency=2", "-restart=false", "-deploymentTimeout=1m")
 		env := map[string]string{
+			"CF_API_ADDR": "https://env.example.test", "CF_USER": "env-user", "CF_PASSWORD": "env-password",
 			"APPRESTAGER_BUILDPACK_NAME": "java", "APPRESTAGER_CONCURRENCY": "invalid",
 			"APPRESTAGER_RESTART": "true", "APPRESTAGER_DEPLOYMENT_TIMEOUT": "5m",
 		}
@@ -87,6 +92,7 @@ func TestApplyEnvDefaults(t *testing.T) {
 			t.Fatal(err)
 		}
 		for name, want := range map[string]string{
+			"cf-api-addr": "https://cli.example.test", "cf-user": "cli-user", "cf-password": "cli-password",
 			"buildpack-name": "", "concurrency": "2", "restart": "false", "deploymentTimeout": "1m0s",
 		} {
 			if got := flags.Lookup(name).Value.String(); got != want {
@@ -99,7 +105,7 @@ func TestApplyEnvDefaults(t *testing.T) {
 		if err := applyEnvDefaults(flags, func(string) (string, bool) { return "", false }); err != nil {
 			t.Fatal(err)
 		}
-		for name, want := range map[string]string{"concurrency": "4", "home-dir": "/default", "restart": "false", "deploymentTimeout": "3m0s"} {
+		for name, want := range map[string]string{"concurrency": "4", "restart": "false", "deploymentTimeout": "3m0s"} {
 			if got := flags.Lookup(name).Value.String(); got != want {
 				t.Errorf("%s = %q, want %q", name, got, want)
 			}
@@ -113,6 +119,54 @@ func TestApplyEnvDefaults(t *testing.T) {
 				t.Fatalf("error = %v, want invalid %s", err, key)
 			}
 		})
+	}
+}
+
+func TestConfigFromCredentialsMissing(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{name: "api address", env: map[string]string{}, want: "CF_API_ADDR"},
+		{name: "user", env: map[string]string{"CF_API_ADDR": "https://api.example.test"}, want: "CF_USER"},
+		{name: "password", env: map[string]string{"CF_API_ADDR": "https://api.example.test", "CF_USER": "user"}, want: "CF_PASSWORD"},
+		{name: "blank password", env: map[string]string{"CF_API_ADDR": "https://api.example.test", "CF_USER": "user", "CF_PASSWORD": " "}, want: "CF_PASSWORD"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := configFromCredentials(tt.env["CF_API_ADDR"], tt.env["CF_USER"], tt.env["CF_PASSWORD"])
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %v, want %s", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestConfigFromCredentialsAuthenticationFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			fmt.Fprintf(w, `{"links":{"uaa":{"href":%q},"login":{"href":%q}}}`, "http://"+r.Host, "http://"+r.Host)
+		case "/oauth/token":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			fmt.Fprint(w, `{"error":"invalid_grant"}`)
+		default:
+			t.Errorf("unexpected request: %s", r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	env := map[string]string{"CF_API_ADDR": server.URL, "CF_USER": "test-user", "CF_PASSWORD": "test-password"}
+	cfg, err := configFromCredentials(env["CF_API_ADDR"], env["CF_USER"], env["CF_PASSWORD"])
+	if err == nil {
+		_, err = client.New(cfg)
+	}
+	if err == nil {
+		t.Fatal("expected authentication error")
+	}
+	if strings.Contains(err.Error(), env["CF_PASSWORD"]) {
+		t.Fatal("authentication error contains password")
 	}
 }
 
@@ -236,6 +290,9 @@ func TestMainCurrentBuildpacks(t *testing.T) {
 		if name := os.Getenv("APPRESTAGER_TEST_NAME"); name != "" {
 			os.Args = append(os.Args, "-buildpack-name="+name)
 		}
+		if api := os.Getenv("APPRESTAGER_TEST_CREDENTIAL_FLAGS"); api != "" {
+			os.Args = append(os.Args, "-cf-api-addr="+api, "-cf-user=test-user", "-cf-password=test-password")
+		}
 		main()
 		return
 	}
@@ -245,6 +302,14 @@ func TestMainCurrentBuildpacks(t *testing.T) {
 		case "/":
 			fmt.Fprintf(w, `{"links":{"uaa":{"href":%q},"login":{"href":%q}}}`, "http://"+r.Host, "http://"+r.Host)
 		case "/oauth/token":
+			if err := r.ParseForm(); err != nil {
+				t.Errorf("parse token request: %v", err)
+			}
+			if r.Form.Get("grant_type") != "password" || r.Form.Get("username") != "test-user" || r.Form.Get("password") != "test-password" {
+				t.Error("token request does not contain expected password-grant credentials")
+				http.Error(w, "invalid grant", http.StatusBadRequest)
+				return
+			}
 			fmt.Fprint(w, `{"access_token":"test-token","token_type":"bearer","expires_in":3600}`)
 		case "/v3/buildpacks":
 			fmt.Fprint(w, `{"resources":[
@@ -266,23 +331,13 @@ func TestMainCurrentBuildpacks(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	home := t.TempDir()
-	if err := os.Mkdir(filepath.Join(home, ".cf"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := json.Marshal(map[string]string{"Target": server.URL, "UaaEndpoint": server.URL, "AuthorizationEndpoint": server.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(home, ".cf", "config.json"), cfg, 0600); err != nil {
-		t.Fatal(err)
-	}
 	for _, tt := range []struct {
-		name      string
-		buildpack string
-		useEnv    bool
-		want      []string
-		wantErr   bool
+		name               string
+		buildpack          string
+		useEnv             bool
+		useCredentialFlags bool
+		want               []string
+		wantErr            bool
 	}{
 		{
 			name: "all buildpacks",
@@ -294,6 +349,10 @@ func TestMainCurrentBuildpacks(t *testing.T) {
 			want: []string{"restaging 2 apps", "buildpack=java_buildpack desired-version=5.1.4", "buildpack=ruby_buildpack desired-version=2.0.0"},
 		},
 		{
+			name: "credential flag overrides", useCredentialFlags: true,
+			want: []string{"restaging 2 apps", "buildpack=java_buildpack desired-version=5.1.4"},
+		},
+		{
 			name: "named buildpack", buildpack: "java_buildpack",
 			want: []string{`resolved current version of buildpack "java_buildpack" to "5.1.4"`,
 				"restaging 1 apps", "restaging //java-old", "buildpack=java_buildpack desired-version=5.1.4"},
@@ -302,7 +361,10 @@ func TestMainCurrentBuildpacks(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "-test.run=^TestMainCurrentBuildpacks$")
-			cmd.Env = append(os.Environ(), "APPRESTAGER_TEST_MAIN=1", "APPRESTAGER_TEST_NAME="+tt.buildpack, "CF_HOME="+home, "CF_USERNAME=test-user", "CF_PASSWORD=test-password")
+			cmd.Env = append(os.Environ(), "APPRESTAGER_TEST_MAIN=1", "APPRESTAGER_TEST_NAME="+tt.buildpack, "CF_HOME="+t.TempDir(), "CF_API_ADDR="+server.URL, "CF_USER=test-user", "CF_PASSWORD=test-password")
+			if tt.useCredentialFlags {
+				cmd.Env = append(cmd.Env, "APPRESTAGER_TEST_CREDENTIAL_FLAGS="+server.URL, "CF_API_ADDR=not-a-url", "CF_USER=wrong-user", "CF_PASSWORD=wrong-password")
+			}
 			if tt.useEnv {
 				cmd.Env = append(cmd.Env, "APPRESTAGER_TEST_USE_ENV=1", "APPRESTAGER_BUILDPACK_VERSION=current")
 			}

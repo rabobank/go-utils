@@ -41,13 +41,15 @@ func init() {
 }
 
 func main() {
+	cfAPIAddr := flag.String("cf-api-addr", "", "CF API URL (or CF_API_ADDR)")
+	cfUser := flag.String("cf-user", "", "CF user name (or CF_USER)")
+	cfPassword := flag.String("cf-password", "", "CF password (prefer CF_PASSWORD)")
 	buildpackName := flag.String("buildpack-name", "", "optional buildpack name to target")
 	buildpackVersion := flag.String("buildpack-version", "", "optional buildpack version to target; use current for the installed version")
 	orgNameFilter := flag.String("org", "", "optional org name to match")
 	spaceNameFilter := flag.String("space", "", "optional space name to match")
 	appNameFilter := flag.String("app", "", "optional app name to match")
 	concurrency := flag.Int("concurrency", 4, "maximum number of restage goroutines to run in parallel")
-	homeDir := flag.String("home-dir", defaultHomeDir(), "CF home directory (defaults to $HOME)")
 	restart := flag.Bool("restart", false, "restart apps that were running before restaging")
 	deploymentTimeout := flag.Duration("deploymentTimeout", 3*time.Minute, "maximum time without rolling deployment health progress (e.g. 3m)")
 	flag.Parse()
@@ -62,9 +64,9 @@ func main() {
 		log.Fatalf("-deploymentTimeout must be positive, got %s", *deploymentTimeout)
 	}
 	ctx := context.Background()
-	cfConfig, err := configFromHome(*homeDir)
+	cfConfig, err := configFromCredentials(*cfAPIAddr, *cfUser, *cfPassword)
 	if err != nil {
-		log.Fatalf("failed to create CF config for %s: %v", *homeDir, err)
+		log.Fatalf("failed to create CF config: %v", err)
 	}
 	cfClient, err := client.New(cfConfig)
 	if err != nil {
@@ -218,13 +220,15 @@ func applyEnvDefaults(flags *flag.FlagSet, lookupEnv func(string) (string, bool)
 		flagName string
 		envName  string
 	}{
+		{"cf-api-addr", "CF_API_ADDR"},
+		{"cf-user", "CF_USER"},
+		{"cf-password", "CF_PASSWORD"},
 		{"buildpack-name", "APPRESTAGER_BUILDPACK_NAME"},
 		{"buildpack-version", "APPRESTAGER_BUILDPACK_VERSION"},
 		{"org", "APPRESTAGER_ORG"},
 		{"space", "APPRESTAGER_SPACE"},
 		{"app", "APPRESTAGER_APP"},
 		{"concurrency", "APPRESTAGER_CONCURRENCY"},
-		{"home-dir", "APPRESTAGER_HOME_DIR"},
 		{"restart", "APPRESTAGER_RESTART"},
 		{"deploymentTimeout", "APPRESTAGER_DEPLOYMENT_TIMEOUT"},
 	} {
@@ -331,19 +335,18 @@ func matchOptionalTarget(orgFilter, spaceFilter, appFilter, orgName, spaceName, 
 	return true
 }
 
-func defaultHomeDir() string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return "."
+func configFromCredentials(apiAddress, username, password string) (*config.Config, error) {
+	apiAddress = strings.TrimSpace(apiAddress)
+	if apiAddress == "" {
+		return nil, errors.New("-cf-api-addr or CF_API_ADDR is required")
 	}
-	return home
-}
-
-func configFromHome(homeDir string) (*config.Config, error) {
-	if cfHome := os.Getenv("CF_HOME"); cfHome != "" {
-		return config.NewFromCFHomeDir(cfHome)
+	if strings.TrimSpace(username) == "" {
+		return nil, errors.New("-cf-user or CF_USER is required")
 	}
-	return config.NewFromCFHomeDir(homeDir)
+	if strings.TrimSpace(password) == "" {
+		return nil, errors.New("-cf-password or CF_PASSWORD is required")
+	}
+	return config.New(apiAddress, config.UserPassword(username, password))
 }
 
 func currentBuildpackVersion(ctx context.Context, cfClient *client.Client, app *resource.App, buildpackName string) (string, string, string, bool, error) {
