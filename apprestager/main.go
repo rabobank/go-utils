@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -23,7 +24,16 @@ type appTarget struct {
 	orgName            string
 	spaceName          string
 	currentDropletGUID string
+	buildpackName      string
+	buildpackVersion   string
 }
+
+type buildpackVersionLookup struct {
+	ctx      context.Context
+	cfClient *client.Client
+}
+
+var buildpackFilenameVersion = regexp.MustCompile(`-v([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)\.zip$`)
 
 func init() {
 	log.SetFlags(log.LstdFlags)
@@ -32,7 +42,7 @@ func init() {
 
 func main() {
 	buildpackName := flag.String("buildpack-name", "", "optional buildpack name to target")
-	buildpackVersion := flag.String("buildpack-version", "", "optional buildpack version to target")
+	buildpackVersion := flag.String("buildpack-version", "", "optional buildpack version to target; use current for the installed version")
 	orgNameFilter := flag.String("org", "", "optional org name to match")
 	spaceNameFilter := flag.String("space", "", "optional space name to match")
 	appNameFilter := flag.String("app", "", "optional app name to match")
@@ -48,7 +58,6 @@ func main() {
 	if *deploymentTimeout <= 0 {
 		log.Fatalf("-deploymentTimeout must be positive, got %s", *deploymentTimeout)
 	}
-
 	ctx := context.Background()
 	cfConfig, err := configFromHome(*homeDir)
 	if err != nil {
@@ -57,6 +66,26 @@ func main() {
 	cfClient, err := client.New(cfConfig)
 	if err != nil {
 		log.Fatalf("failed to create CF client: %v", err)
+	}
+
+	var installedVersions map[string]string
+	currentVersionRequested := strings.EqualFold(strings.TrimSpace(*buildpackVersion), "current")
+	if currentVersionRequested {
+		versions, err := (buildpackVersionLookup{ctx: ctx, cfClient: cfClient}).currentBuildpackVersions()
+		if err != nil {
+			log.Fatalf("failed to resolve current buildpack versions: %v", err)
+		}
+		installedVersions = versions
+		if strings.TrimSpace(*buildpackName) != "" {
+			version, ok := versions[strings.ToLower(strings.TrimSpace(*buildpackName))]
+			if !ok {
+				log.Fatalf("no unambiguous current version found for buildpack %q", *buildpackName)
+			}
+			*buildpackVersion = version
+			log.Printf("resolved current version of buildpack %q to %q", *buildpackName, version)
+		} else {
+			log.Printf("resolved current buildpack versions: %v", versions)
+		}
 	}
 
 	apps, spaces, orgs, err := listTargetApps(ctx, cfClient, *orgNameFilter, *spaceNameFilter, *appNameFilter)
@@ -97,18 +126,34 @@ func main() {
 			continue
 		}
 
+		if currentVersionRequested && strings.TrimSpace(*buildpackName) == "" {
+			dropletGUID, name, version, found, err := outdatedCurrentBuildpack(ctx, cfClient, app, installedVersions)
+			if err != nil {
+				log.Printf("warning: unable to determine buildpack for %s/%s/%s: %v", orgName, spaceName, app.Name, err)
+				continue
+			}
+			if !found {
+				continue
+			}
+			candidates = append(candidates, appTarget{
+				app: app, orgName: orgName, spaceName: spaceName, currentDropletGUID: dropletGUID,
+				buildpackName: name, buildpackVersion: version,
+			})
+			continue
+		}
+
 		currentDropletGUID, _, currentBuildpackVersion, found, err := currentBuildpackVersion(ctx, cfClient, app, *buildpackName)
 		if err != nil {
-			log.Printf("warning: unable to determine buildpack for org=%s space=%s app=%s: %v", orgName, spaceName, app.Name, err)
+			log.Printf("warning: unable to determine buildpack for %s/%s/%s: %v", orgName, spaceName, app.Name, err)
 			continue
 		}
 		if !found {
-			log.Printf("skip org=%s space=%s app=%s: current droplet does not report buildpack %q", orgName, spaceName, app.Name, *buildpackName)
+			log.Printf("skip %s/%s/%s: current droplet does not report buildpack %q", orgName, spaceName, app.Name, *buildpackName)
 			continue
 		}
 		if strings.TrimSpace(*buildpackVersion) != "" &&
 			strings.TrimSpace(currentBuildpackVersion) == strings.TrimSpace(*buildpackVersion) {
-			log.Printf("skip org=%s space=%s app=%s: buildpack %q is already version %q", orgName, spaceName, app.Name, *buildpackName, *buildpackVersion)
+			log.Printf("skip %s/%s/%s: buildpack %q is already version %q", orgName, spaceName, app.Name, *buildpackName, *buildpackVersion)
 			continue
 		}
 		candidates = append(candidates, appTarget{
@@ -116,6 +161,8 @@ func main() {
 			orgName:            orgName,
 			spaceName:          spaceName,
 			currentDropletGUID: currentDropletGUID,
+			buildpackName:      *buildpackName,
+			buildpackVersion:   *buildpackVersion,
 		})
 	}
 
@@ -142,8 +189,8 @@ func main() {
 	for i := 0; i < *concurrency; i++ {
 		wg.Go(func() {
 			for job := range jobs {
-				if err := restageApp(successfulRestages, ctx, cfClient, job.app, job.orgName, job.spaceName, job.currentDropletGUID, *buildpackName, *buildpackVersion, *restart, *deploymentTimeout); err != nil {
-					log.Printf("failed restage org=%s space=%s app=%s: %v", job.orgName, job.spaceName, job.app.Name, err)
+				if err := restageApp(successfulRestages, ctx, cfClient, job.app, job.orgName, job.spaceName, job.currentDropletGUID, job.buildpackName, job.buildpackVersion, *restart, *deploymentTimeout); err != nil {
+					log.Printf("failed restage %s/%s/%s: %v", job.orgName, job.spaceName, job.app.Name, err)
 					continue
 				}
 				atomic.AddInt32(&successfulRestages, 1)
@@ -152,13 +199,50 @@ func main() {
 	}
 
 	for _, candidate := range candidates {
-		//log.Printf("queued org=%s space=%s app=%s for restage", candidate.orgName, candidate.spaceName, candidate.app.Name)
+		//log.Printf("queued %s/%s/%s for restage", candidate.orgName, candidate.spaceName, candidate.app.Name)
 		jobs <- candidate
 	}
 	close(jobs)
 	wg.Wait()
 
 	log.Printf("completed restage scan for buildpack %q version %q: %d restages performed", *buildpackName, *buildpackVersion, atomic.LoadInt32(&successfulRestages))
+}
+
+func (lookup buildpackVersionLookup) currentBuildpackVersions() (map[string]string, error) {
+	buildpacks, err := lookup.cfClient.Buildpacks.ListAll(lookup.ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("list buildpacks: %w", err)
+	}
+	versions := make(map[string]string, len(buildpacks))
+	ambiguous := make(map[string]bool)
+	for _, buildpack := range buildpacks {
+		if buildpack == nil || strings.TrimSpace(buildpack.Name) == "" {
+			log.Printf("warning: ignoring buildpack with no name")
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(buildpack.Name))
+		if ambiguous[name] {
+			continue
+		}
+		var matches []string
+		if buildpack.Filename != nil {
+			matches = buildpackFilenameVersion.FindStringSubmatch(*buildpack.Filename)
+		}
+		if len(matches) != 2 {
+			log.Printf("warning: cannot determine version from filename for buildpack %q", buildpack.Name)
+			delete(versions, name)
+			ambiguous[name] = true
+			continue
+		}
+		if existing, ok := versions[name]; ok && existing != matches[1] {
+			log.Printf("warning: buildpack %q has conflicting installed versions %q and %q", buildpack.Name, existing, matches[1])
+			delete(versions, name)
+			ambiguous[name] = true
+			continue
+		}
+		versions[name] = matches[1]
+	}
+	return versions, nil
 }
 
 func listTargetApps(ctx context.Context, cfClient *client.Client, orgFilter, spaceFilter, appFilter string) ([]*resource.App, []*resource.Space, []*resource.Organization, error) {
@@ -231,12 +315,12 @@ func configFromHome(homeDir string) (*config.Config, error) {
 }
 
 func currentBuildpackVersion(ctx context.Context, cfClient *client.Client, app *resource.App, buildpackName string) (string, string, string, bool, error) {
-	droplet, err := cfClient.Droplets.GetCurrentForApp(ctx, app.GUID)
+	droplet, err := currentDropletForApp(ctx, cfClient, app)
 	if err != nil {
-		if strings.Contains(err.Error(), "404") || strings.Contains(strings.ToLower(err.Error()), "not found") {
-			return "", "", "", false, nil
-		}
-		return "", "", "", false, fmt.Errorf("get current droplet for app %s: %w", app.Name, err)
+		return "", "", "", false, err
+	}
+	if droplet == nil {
+		return "", "", "", false, nil
 	}
 	for _, bp := range droplet.Buildpacks {
 		name := strings.TrimSpace(bp.Name)
@@ -256,8 +340,45 @@ func currentBuildpackVersion(ctx context.Context, cfClient *client.Client, app *
 	return droplet.GUID, "", "", false, nil
 }
 
+func currentDropletForApp(ctx context.Context, cfClient *client.Client, app *resource.App) (*resource.Droplet, error) {
+	droplet, err := cfClient.Droplets.GetCurrentForApp(ctx, app.GUID)
+	if err != nil {
+		if strings.Contains(err.Error(), "404") || strings.Contains(strings.ToLower(err.Error()), "not found") {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("get current droplet for app %s: %w", app.Name, err)
+	}
+	return droplet, nil
+}
+
+func outdatedCurrentBuildpack(ctx context.Context, cfClient *client.Client, app *resource.App, versions map[string]string) (string, string, string, bool, error) {
+	droplet, err := currentDropletForApp(ctx, cfClient, app)
+	if err != nil {
+		return "", "", "", false, err
+	}
+	if droplet == nil {
+		return "", "", "", false, nil
+	}
+	var outdatedName, desiredVersion string
+	for _, buildpack := range droplet.Buildpacks {
+		name := strings.TrimSpace(buildpack.Name)
+		if name == "" {
+			name = strings.TrimSpace(buildpack.BuildpackName)
+		}
+		version, ok := versions[strings.ToLower(name)]
+		if !ok {
+			log.Printf("warning: app %s buildpack %q has no unambiguous installed version; cannot compare", app.Name, name)
+			continue
+		}
+		if outdatedName == "" && strings.TrimSpace(buildpack.Version) != version {
+			outdatedName, desiredVersion = name, version
+		}
+	}
+	return droplet.GUID, outdatedName, desiredVersion, outdatedName != "", nil
+}
+
 func restageApp(successfulRestages int32, ctx context.Context, cfClient *client.Client, app *resource.App, orgName, spaceName, currentDropletGUID, buildpackName, buildpackVersion string, restart bool, deploymentTimeout time.Duration) error {
-	log.Printf("restaging org=%s space=%s app=%s current-droplet-guid=%s buildpack=%s desired-version=%s", orgName, spaceName, app.Name, currentDropletGUID, buildpackName, buildpackVersion)
+	log.Printf("restaging %s/%s/%s current-droplet-guid=%s buildpack=%s desired-version=%s", orgName, spaceName, app.Name, currentDropletGUID, buildpackName, buildpackVersion)
 
 	readyPackageOpts := client.NewPackageListOptions()
 	readyPackageOpts.States.EqualTo(string(resource.PackageStateReady))
@@ -301,7 +422,7 @@ func restageApp(successfulRestages int32, ctx context.Context, cfClient *client.
 	} else if _, err := cfClient.Droplets.SetCurrentAssociationForApp(ctx, app.GUID, stagedBuild.Droplet.GUID); err != nil {
 		return fmt.Errorf("set current droplet for app %s to %s: %w", app.Name, stagedBuild.Droplet.GUID, err)
 	}
-	log.Printf("%d - completed restage org=%s space=%s app=%s", successfulRestages, orgName, spaceName, app.Name)
+	log.Printf("%d - completed restage %s/%s/%s", successfulRestages, orgName, spaceName, app.Name)
 	return nil
 }
 

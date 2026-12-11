@@ -3,10 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -27,6 +31,201 @@ const (
 type expectedRequest struct {
 	path, query, response string
 	status                int
+}
+
+func TestCurrentBuildpackVersions(t *testing.T) {
+	cfClient := targetTestClient(t, []expectedRequest{
+		{
+			path: "/v3/buildpacks", query: "page=1&per_page=50",
+			response: `{"resources":[
+				{"name":"java_buildpack","filename":"java-buildpack-offline-cflinuxfs5-v5.1.4.zip"},
+				{"name":"go_buildpack","filename":"go_buildpack-cached-cflinuxfs5-v1.11.2.zip"},
+				{"name":"nodejs_buildpack","filename":"nodejs_buildpack-cached-cflinuxfs5-v1.9.8.zip"},
+				{"name":"python_buildpack","filename":"python_buildpack-cached-cflinuxfs5-v1.9.9.zip"},
+				{"name":"binary_buildpack","filename":"binary_buildpack-cached-cflinuxfs5-v1.1.20.zip"},
+				{"name":"ruby_buildpack","filename":"ruby_buildpack-cflinuxfs4-v1.2.3-rc.1.zip"},
+				{"name":"same_buildpack","filename":"same_buildpack-cflinuxfs4-v2.0.0.zip"},
+				{"name":"conflict_buildpack","filename":"conflict_buildpack-cflinuxfs4-v1.0.0.zip"},
+				{"name":"missing_buildpack","filename":"missing_buildpack-v1.0.0.zip"},
+				{"name":"bad_buildpack","filename":"bad_buildpack.zip"}
+			],"pagination":{"next":{"href":"http://example.test/v3/buildpacks?page=2&per_page=50"}}}`,
+		},
+		{
+			path: "/v3/buildpacks", query: "page=2&per_page=50",
+			response: `{"resources":[
+				{"name":"same_buildpack","filename":"same_buildpack-cflinuxfs5-v2.0.0.zip"},
+				{"name":"conflict_buildpack","filename":"conflict_buildpack-cflinuxfs5-v2.0.0.zip"},
+				{"name":"missing_buildpack","filename":null},
+				{"name":"other_buildpack","filename":"other_buildpack-cflinuxfs5-v3.4.5.zip"},
+				{"name":""}
+			]}`,
+		},
+	})
+	versions, err := (buildpackVersionLookup{ctx: context.Background(), cfClient: cfClient}).currentBuildpackVersions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"java_buildpack":   "5.1.4",
+		"go_buildpack":     "1.11.2",
+		"nodejs_buildpack": "1.9.8",
+		"python_buildpack": "1.9.9",
+		"binary_buildpack": "1.1.20",
+		"ruby_buildpack":   "1.2.3-rc.1",
+		"same_buildpack":   "2.0.0",
+		"other_buildpack":  "3.4.5",
+	}
+	if !reflect.DeepEqual(versions, want) {
+		t.Errorf("versions = %v, want %v", versions, want)
+	}
+}
+
+func TestCurrentBuildpackVersionsListError(t *testing.T) {
+	cfClient := targetTestClient(t, []expectedRequest{{
+		path: "/v3/buildpacks", query: "page=1&per_page=50", status: http.StatusForbidden,
+		response: `{"errors":[{"code":10003,"title":"CF-NotAuthorized","detail":"not authorized"}]}`,
+	}})
+	_, err := (buildpackVersionLookup{ctx: context.Background(), cfClient: cfClient}).currentBuildpackVersions()
+	if err == nil || !strings.Contains(err.Error(), "not authorized") {
+		t.Fatalf("error = %v, want authorization error", err)
+	}
+}
+
+func TestOutdatedCurrentBuildpack(t *testing.T) {
+	versions := map[string]string{"java_buildpack": "5.1.4", "ruby_buildpack": "2.0.0"}
+	for _, tt := range []struct {
+		name, response, wantName, wantVersion string
+		status                                int
+		wantErr                               bool
+	}{
+		{
+			name: "all current",
+			response: `{"guid":"droplet-1","buildpacks":[
+				{"name":"java_buildpack","version":"5.1.4"},
+				{"name":"ruby_buildpack","version":"2.0.0"}]}`,
+		},
+		{
+			name: "second buildpack outdated",
+			response: `{"guid":"droplet-1","buildpacks":[
+				{"name":"java_buildpack","version":"5.1.4"},
+				{"name":"ruby_buildpack","version":"1.0.0"}]}`,
+			wantName: "ruby_buildpack", wantVersion: "2.0.0",
+		},
+		{
+			name: "name fallback",
+			response: `{"guid":"droplet-1","buildpacks":[
+				{"buildpack_name":"JAVA_BUILDPACK","version":"5.0.0"}]}`,
+			wantName: "JAVA_BUILDPACK", wantVersion: "5.1.4",
+		},
+		{
+			name:     "unknown buildpack",
+			response: `{"guid":"droplet-1","buildpacks":[{"name":"custom","version":"1.0.0"}]}`,
+		},
+		{name: "missing droplet", status: http.StatusNotFound, response: `{"errors":[{"title":"CF-ResourceNotFound","detail":"not found"}]}`},
+		{name: "server error", status: http.StatusForbidden, response: `{"errors":[{"title":"CF-NotAuthorized","detail":"not authorized"}]}`, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfClient := targetTestClient(t, []expectedRequest{{
+				path: "/v3/apps/app-1/droplets/current", response: tt.response, status: tt.status,
+			}})
+			app := &resource.App{Resource: resource.Resource{GUID: "app-1"}, Name: "app"}
+			guid, name, version, found, err := outdatedCurrentBuildpack(context.Background(), cfClient, app, versions)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if name != tt.wantName || version != tt.wantVersion || found != (tt.wantName != "") {
+				t.Fatalf("guid=%q name=%q version=%q found=%v", guid, name, version, found)
+			}
+			if found && guid != "droplet-1" {
+				t.Errorf("droplet GUID = %q, want droplet-1", guid)
+			}
+		})
+	}
+}
+
+func TestMainCurrentBuildpacks(t *testing.T) {
+	if os.Getenv("APPRESTAGER_TEST_MAIN") == "1" {
+		flag.CommandLine = flag.NewFlagSet("apprestager", flag.ExitOnError)
+		os.Args = []string{"apprestager", "-buildpack-version=current"}
+		if name := os.Getenv("APPRESTAGER_TEST_NAME"); name != "" {
+			os.Args = append(os.Args, "-buildpack-name="+name)
+		}
+		main()
+		return
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/":
+			fmt.Fprintf(w, `{"links":{"uaa":{"href":%q},"login":{"href":%q}}}`, "http://"+r.Host, "http://"+r.Host)
+		case "/oauth/token":
+			fmt.Fprint(w, `{"access_token":"test-token","token_type":"bearer","expires_in":3600}`)
+		case "/v3/buildpacks":
+			fmt.Fprint(w, `{"resources":[
+				{"name":"java_buildpack","filename":"java_buildpack-cflinuxfs5-v5.1.4.zip"},
+				{"name":"ruby_buildpack","filename":"ruby_buildpack-cflinuxfs5-v2.0.0.zip"}]}`)
+		case "/v3/apps":
+			fmt.Fprint(w, `{"resources":[{"guid":"java-old","name":"java-old"},{"guid":"ruby-old","name":"ruby-old"},{"guid":"current","name":"current"}],"included":{}}`)
+		case "/v3/apps/java-old/droplets/current":
+			fmt.Fprint(w, `{"guid":"d1","buildpacks":[{"name":"java_buildpack","version":"5.0.0"}]}`)
+		case "/v3/apps/ruby-old/droplets/current":
+			fmt.Fprint(w, `{"guid":"d2","buildpacks":[{"name":"ruby_buildpack","version":"1.0.0"}]}`)
+		case "/v3/apps/current/droplets/current":
+			fmt.Fprint(w, `{"guid":"d3","buildpacks":[{"name":"java_buildpack","version":"5.1.4"},{"name":"ruby_buildpack","version":"2.0.0"}]}`)
+		case "/v3/apps/java-old/packages", "/v3/apps/ruby-old/packages":
+			fmt.Fprint(w, `{"resources":[]}`)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	home := t.TempDir()
+	if err := os.Mkdir(filepath.Join(home, ".cf"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := json.Marshal(map[string]string{"Target": server.URL, "UaaEndpoint": server.URL, "AuthorizationEndpoint": server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".cf", "config.json"), cfg, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name      string
+		buildpack string
+		want      []string
+		wantErr   bool
+	}{
+		{
+			name: "all buildpacks",
+			want: []string{"restaging 2 apps", "app=java-old", "buildpack=java_buildpack desired-version=5.1.4",
+				"app=ruby-old", "buildpack=ruby_buildpack desired-version=2.0.0"},
+		},
+		{
+			name: "named buildpack", buildpack: "java_buildpack",
+			want: []string{`resolved current version of buildpack "java_buildpack" to "5.1.4"`,
+				"restaging 1 apps", "app=java-old", "buildpack=java_buildpack desired-version=5.1.4"},
+		},
+		{name: "unknown buildpack", buildpack: "missing", want: []string{"no unambiguous current version found"}, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestMainCurrentBuildpacks$")
+			cmd.Env = append(os.Environ(), "APPRESTAGER_TEST_MAIN=1", "APPRESTAGER_TEST_NAME="+tt.buildpack, "CF_HOME="+home, "CF_USERNAME=test-user", "CF_PASSWORD=test-password")
+			output, err := cmd.CombinedOutput()
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("run apprestager: %v\n%s", err, output)
+			}
+			for _, want := range tt.want {
+				if !strings.Contains(string(output), want) {
+					t.Errorf("output missing %q:\n%s", want, output)
+				}
+			}
+			if strings.Contains(string(output), "restaging org= space= app=current") {
+				t.Errorf("current app should not be restaged:\n%s", output)
+			}
+		})
+	}
 }
 
 func TestRollingRestart(t *testing.T) {
