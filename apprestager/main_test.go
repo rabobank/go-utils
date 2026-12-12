@@ -342,7 +342,7 @@ func TestMainCurrentBuildpacks(t *testing.T) {
 		{
 			name: "all buildpacks",
 			want: []string{"restaging 2 apps", "restaging //java-old", "buildpack=java_buildpack desired-version=5.1.4",
-				"restaging //ruby-old", "buildpack=ruby_buildpack desired-version=2.0.0"},
+				"restaging //ruby-old", "buildpack=ruby_buildpack desired-version=2.0.0", "0 restages performed, 2 restages failed"},
 		},
 		{
 			name: "environment version", useEnv: true,
@@ -355,7 +355,7 @@ func TestMainCurrentBuildpacks(t *testing.T) {
 		{
 			name: "named buildpack", buildpack: "java_buildpack",
 			want: []string{`resolved current version of buildpack "java_buildpack" to "5.1.4"`,
-				"restaging 1 apps", "restaging //java-old", "buildpack=java_buildpack desired-version=5.1.4"},
+				"restaging 1 apps", "restaging //java-old", "buildpack=java_buildpack desired-version=5.1.4", "0 restages performed, 1 restages failed"},
 		},
 		{name: "unknown buildpack", buildpack: "missing", want: []string{"no unambiguous current version found"}, wantErr: true},
 	} {

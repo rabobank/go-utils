@@ -190,15 +190,17 @@ func main() {
 
 	jobs := make(chan appTarget)
 	var wg sync.WaitGroup
-	var successfulRestages int32
+	var successfulRestages atomic.Int32
+	var failedRestages atomic.Int32
 	for i := 0; i < *concurrency; i++ {
 		wg.Go(func() {
 			for job := range jobs {
-				if err := restageApp(successfulRestages, ctx, cfClient, job.app, job.orgName, job.spaceName, job.currentDropletGUID, job.buildpackName, job.buildpackVersion, *restart, *deploymentTimeout); err != nil {
+				if err := restageApp(successfulRestages.Load(), ctx, cfClient, job.app, job.orgName, job.spaceName, job.currentDropletGUID, job.buildpackName, job.buildpackVersion, *restart, *deploymentTimeout); err != nil {
+					failedRestages.Add(1)
 					log.Printf("failed restage %s/%s/%s: %v", job.orgName, job.spaceName, job.app.Name, err)
 					continue
 				}
-				atomic.AddInt32(&successfulRestages, 1)
+				successfulRestages.Add(1)
 			}
 		})
 	}
@@ -210,7 +212,7 @@ func main() {
 	close(jobs)
 	wg.Wait()
 
-	log.Printf("completed restage scan for buildpack %q version %q: %d restages performed", *buildpackName, *buildpackVersion, atomic.LoadInt32(&successfulRestages))
+	log.Printf("completed restage scan for buildpack %q version %q: %d restages performed, %d restages failed", *buildpackName, *buildpackVersion, successfulRestages.Load(), failedRestages.Load())
 }
 
 func applyEnvDefaults(flags *flag.FlagSet, lookupEnv func(string) (string, bool)) error {
