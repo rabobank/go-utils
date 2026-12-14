@@ -84,10 +84,12 @@ func main() {
 		if strings.TrimSpace(*buildpackName) != "" {
 			version, ok := versions[strings.ToLower(strings.TrimSpace(*buildpackName))]
 			if !ok {
-				log.Fatalf("no unambiguous current version found for buildpack %q", *buildpackName)
+				log.Printf("warning: no unambiguous current version found for buildpack %q; matching apps will be restaged", *buildpackName)
+				*buildpackVersion = ""
+			} else {
+				*buildpackVersion = version
+				log.Printf("resolved current version of buildpack %q to %q", *buildpackName, version)
 			}
-			*buildpackVersion = version
-			log.Printf("resolved current version of buildpack %q to %q", *buildpackName, version)
 		} else {
 			log.Printf("resolved current buildpack versions: %v", versions)
 		}
@@ -397,21 +399,22 @@ func outdatedCurrentBuildpack(ctx context.Context, cfClient *client.Client, app 
 		return "", "", "", false, nil
 	}
 	var outdatedName, desiredVersion string
+	found := false
 	for _, buildpack := range droplet.Buildpacks {
 		name := strings.TrimSpace(buildpack.Name)
 		if name == "" {
 			name = strings.TrimSpace(buildpack.BuildpackName)
 		}
 		version, ok := versions[strings.ToLower(name)]
-		if !ok {
-			log.Printf("warning: app %s buildpack %q has no unambiguous installed version; cannot compare", app.Name, name)
-			continue
+		if !ok || strings.TrimSpace(version) == "" {
+			log.Printf("warning: app %s buildpack %q has no unambiguous installed version; selecting for restage", app.Name, name)
 		}
-		if outdatedName == "" && strings.TrimSpace(buildpack.Version) != version {
+		if !found && (!ok || strings.TrimSpace(version) == "" || strings.TrimSpace(buildpack.Version) != version) {
 			outdatedName, desiredVersion = name, version
+			found = true
 		}
 	}
-	return droplet.GUID, outdatedName, desiredVersion, outdatedName != "", nil
+	return droplet.GUID, outdatedName, desiredVersion, found, nil
 }
 
 func restageApp(successfulRestages int32, ctx context.Context, cfClient *client.Client, app *resource.App, orgName, spaceName, currentDropletGUID, buildpackName, buildpackVersion string, restart bool, deploymentTimeout time.Duration) error {

@@ -234,6 +234,7 @@ func TestOutdatedCurrentBuildpack(t *testing.T) {
 		name, response, wantName, wantVersion string
 		status                                int
 		wantErr                               bool
+		wantFound                             bool
 	}{
 		{
 			name: "all current",
@@ -246,17 +247,34 @@ func TestOutdatedCurrentBuildpack(t *testing.T) {
 			response: `{"guid":"droplet-1","buildpacks":[
 				{"name":"java_buildpack","version":"5.1.4"},
 				{"name":"ruby_buildpack","version":"1.0.0"}]}`,
-			wantName: "ruby_buildpack", wantVersion: "2.0.0",
+			wantName: "ruby_buildpack", wantVersion: "2.0.0", wantFound: true,
 		},
 		{
 			name: "name fallback",
 			response: `{"guid":"droplet-1","buildpacks":[
 				{"buildpack_name":"JAVA_BUILDPACK","version":"5.0.0"}]}`,
-			wantName: "JAVA_BUILDPACK", wantVersion: "5.1.4",
+			wantName: "JAVA_BUILDPACK", wantVersion: "5.1.4", wantFound: true,
 		},
 		{
 			name:     "unknown buildpack",
 			response: `{"guid":"droplet-1","buildpacks":[{"name":"custom","version":"1.0.0"}]}`,
+			wantName: "custom", wantFound: true,
+		},
+		{
+			name:     "missing droplet version",
+			response: `{"guid":"droplet-1","buildpacks":[{"name":"java_buildpack"}]}`,
+			wantName: "java_buildpack", wantVersion: "5.1.4", wantFound: true,
+		},
+		{
+			name:      "missing buildpack name",
+			response:  `{"guid":"droplet-1","buildpacks":[{"version":"1.0.0"}]}`,
+			wantFound: true,
+		},
+		{
+			name: "unknown after current buildpack",
+			response: `{"guid":"droplet-1","buildpacks":[
+				{"name":"java_buildpack","version":"5.1.4"},{"name":"custom","version":"1.0.0"}]}`,
+			wantName: "custom", wantFound: true,
 		},
 		{name: "missing droplet", status: http.StatusNotFound, response: `{"errors":[{"title":"CF-ResourceNotFound","detail":"not found"}]}`},
 		{name: "server error", status: http.StatusForbidden, response: `{"errors":[{"title":"CF-NotAuthorized","detail":"not authorized"}]}`, wantErr: true},
@@ -270,7 +288,7 @@ func TestOutdatedCurrentBuildpack(t *testing.T) {
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("error = %v, wantErr %v", err, tt.wantErr)
 			}
-			if name != tt.wantName || version != tt.wantVersion || found != (tt.wantName != "") {
+			if name != tt.wantName || version != tt.wantVersion || found != tt.wantFound {
 				t.Fatalf("guid=%q name=%q version=%q found=%v", guid, name, version, found)
 			}
 			if found && guid != "droplet-1" {
@@ -314,16 +332,21 @@ func TestMainCurrentBuildpacks(t *testing.T) {
 		case "/v3/buildpacks":
 			fmt.Fprint(w, `{"resources":[
 				{"name":"java_buildpack","filename":"java_buildpack-cflinuxfs5-v5.1.4.zip"},
-				{"name":"ruby_buildpack","filename":"ruby_buildpack-cflinuxfs5-v2.0.0.zip"}]}`)
+				{"name":"ruby_buildpack","filename":"ruby_buildpack-cflinuxfs5-v2.0.0.zip"},
+				{"name":"unknown_buildpack","filename":null}]}`)
 		case "/v3/apps":
-			fmt.Fprint(w, `{"resources":[{"guid":"java-old","name":"java-old"},{"guid":"ruby-old","name":"ruby-old"},{"guid":"current","name":"current"}],"included":{}}`)
+			fmt.Fprint(w, `{"resources":[{"guid":"java-old","name":"java-old"},{"guid":"ruby-old","name":"ruby-old"},{"guid":"current","name":"current"},{"guid":"unknown","name":"unknown"},{"guid":"no-version","name":"no-version"}],"included":{}}`)
 		case "/v3/apps/java-old/droplets/current":
 			fmt.Fprint(w, `{"guid":"d1","buildpacks":[{"name":"java_buildpack","version":"5.0.0"}]}`)
 		case "/v3/apps/ruby-old/droplets/current":
 			fmt.Fprint(w, `{"guid":"d2","buildpacks":[{"name":"ruby_buildpack","version":"1.0.0"}]}`)
 		case "/v3/apps/current/droplets/current":
 			fmt.Fprint(w, `{"guid":"d3","buildpacks":[{"name":"java_buildpack","version":"5.1.4"},{"name":"ruby_buildpack","version":"2.0.0"}]}`)
-		case "/v3/apps/java-old/packages", "/v3/apps/ruby-old/packages":
+		case "/v3/apps/unknown/droplets/current":
+			fmt.Fprint(w, `{"guid":"d4","buildpacks":[{"name":"unknown_buildpack","version":"1.0.0"}]}`)
+		case "/v3/apps/no-version/droplets/current":
+			fmt.Fprint(w, `{"guid":"d5","buildpacks":[{"name":"java_buildpack"}]}`)
+		case "/v3/apps/java-old/packages", "/v3/apps/ruby-old/packages", "/v3/apps/unknown/packages", "/v3/apps/no-version/packages":
 			fmt.Fprint(w, `{"resources":[]}`)
 		default:
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
@@ -341,23 +364,24 @@ func TestMainCurrentBuildpacks(t *testing.T) {
 	}{
 		{
 			name: "all buildpacks",
-			want: []string{"restaging 2 apps", "restaging //java-old", "buildpack=java_buildpack desired-version=5.1.4",
-				"restaging //ruby-old", "buildpack=ruby_buildpack desired-version=2.0.0", "0 restages performed, 2 restages failed"},
+			want: []string{"restaging 4 apps", "restaging //java-old", "buildpack=java_buildpack desired-version=5.1.4",
+				"restaging //ruby-old", "buildpack=ruby_buildpack desired-version=2.0.0", "restaging //unknown", "restaging //no-version", "0 restages performed, 4 restages failed"},
 		},
 		{
 			name: "environment version", useEnv: true,
-			want: []string{"restaging 2 apps", "buildpack=java_buildpack desired-version=5.1.4", "buildpack=ruby_buildpack desired-version=2.0.0"},
+			want: []string{"restaging 4 apps", "buildpack=java_buildpack desired-version=5.1.4", "buildpack=ruby_buildpack desired-version=2.0.0"},
 		},
 		{
 			name: "credential flag overrides", useCredentialFlags: true,
-			want: []string{"restaging 2 apps", "buildpack=java_buildpack desired-version=5.1.4"},
+			want: []string{"restaging 4 apps", "buildpack=java_buildpack desired-version=5.1.4"},
 		},
 		{
 			name: "named buildpack", buildpack: "java_buildpack",
 			want: []string{`resolved current version of buildpack "java_buildpack" to "5.1.4"`,
-				"restaging 1 apps", "restaging //java-old", "buildpack=java_buildpack desired-version=5.1.4", "0 restages performed, 1 restages failed"},
+				"restaging 2 apps", "restaging //java-old", "restaging //no-version", "buildpack=java_buildpack desired-version=5.1.4", "0 restages performed, 2 restages failed"},
 		},
-		{name: "unknown buildpack", buildpack: "missing", want: []string{"no unambiguous current version found"}, wantErr: true},
+		{name: "unknown installed version", buildpack: "unknown_buildpack", want: []string{"no unambiguous current version found", "restaging 1 apps", "restaging //unknown", "0 restages performed, 1 restages failed"}},
+		{name: "missing buildpack", buildpack: "missing", want: []string{"no unambiguous current version found", "no apps matched"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "-test.run=^TestMainCurrentBuildpacks$")
