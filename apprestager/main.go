@@ -17,6 +17,7 @@ import (
 	"github.com/cloudfoundry/go-cfclient/v3/client"
 	"github.com/cloudfoundry/go-cfclient/v3/config"
 	"github.com/cloudfoundry/go-cfclient/v3/resource"
+	"github.com/rabobank/go-utils/apprestager/mail"
 )
 
 type appTarget struct {
@@ -37,7 +38,7 @@ var buildpackFilenameVersion = regexp.MustCompile(`-v([0-9]+\.[0-9]+\.[0-9]+(?:[
 
 func init() {
 	log.SetFlags(log.LstdFlags)
-	log.SetOutput(os.Stdout)
+	log.SetOutput(os.Stderr)
 }
 
 func main() {
@@ -52,6 +53,8 @@ func main() {
 	concurrency := flag.Int("concurrency", 4, "maximum number of restage goroutines to run in parallel")
 	restart := flag.Bool("restart", false, "restart apps that were running before restaging")
 	deploymentTimeout := flag.Duration("deploymentTimeout", 3*time.Minute, "maximum time without rolling deployment health progress (e.g. 3m)")
+	spaceConfigLocation := flag.String("spaceConfigLocation", "", "space config directory for failure mail recipients")
+	sendEmailsForFailures := flag.Bool("sendEmailsForFailures", true, "prepare failure mail JSON when a space config directory is configured")
 	flag.Parse()
 
 	if err := applyEnvDefaults(flag.CommandLine, os.LookupEnv); err != nil {
@@ -62,6 +65,14 @@ func main() {
 	}
 	if *deploymentTimeout <= 0 {
 		log.Fatalf("-deploymentTimeout must be positive, got %s", *deploymentTimeout)
+	}
+	var notifications *mail.Notifications
+	if *sendEmailsForFailures && strings.TrimSpace(*spaceConfigLocation) != "" {
+		var err error
+		notifications, err = mail.New(*spaceConfigLocation)
+		if err != nil {
+			log.Fatalf("failed to configure failure emails: %v", err)
+		}
 	}
 	ctx := context.Background()
 	cfConfig, err := configFromCredentials(*cfAPIAddr, *cfUser, *cfPassword)
@@ -200,6 +211,11 @@ func main() {
 				if err := restageApp(successfulRestages.Load(), ctx, cfClient, job.app, job.orgName, job.spaceName, job.currentDropletGUID, job.buildpackName, job.buildpackVersion, *restart, *deploymentTimeout); err != nil {
 					failedRestages.Add(1)
 					log.Printf("failed restage %s/%s/%s: %v", job.orgName, job.spaceName, job.app.Name, err)
+					if notifications != nil {
+						if mailErr := notifications.AddFailure(job.orgName, job.spaceName, job.app.Name, err); mailErr != nil {
+							log.Printf("failed to prepare failure email for %s/%s/%s: %v", job.orgName, job.spaceName, job.app.Name, mailErr)
+						}
+					}
 					continue
 				}
 				successfulRestages.Add(1)
@@ -215,6 +231,11 @@ func main() {
 	wg.Wait()
 
 	log.Printf("completed restage scan for buildpack %q version %q: %d restages performed, %d restages failed", *buildpackName, *buildpackVersion, successfulRestages.Load(), failedRestages.Load())
+	if notifications != nil {
+		if err := notifications.Write(os.Stdout); err != nil {
+			log.Fatalf("failed to output failure emails: %v", err)
+		}
+	}
 }
 
 func applyEnvDefaults(flags *flag.FlagSet, lookupEnv func(string) (string, bool)) error {
@@ -227,14 +248,16 @@ func applyEnvDefaults(flags *flag.FlagSet, lookupEnv func(string) (string, bool)
 		{"cf-api-addr", "CF_API_ADDR"},
 		{"cf-user", "CF_USER"},
 		{"cf-password", "CF_PASSWORD"},
-		{"buildpack-name", "APPRESTAGER_BUILDPACK_NAME"},
-		{"buildpack-version", "APPRESTAGER_BUILDPACK_VERSION"},
-		{"org", "APPRESTAGER_ORG"},
-		{"space", "APPRESTAGER_SPACE"},
-		{"app", "APPRESTAGER_APP"},
-		{"concurrency", "APPRESTAGER_CONCURRENCY"},
-		{"restart", "APPRESTAGER_RESTART"},
-		{"deploymentTimeout", "APPRESTAGER_DEPLOYMENT_TIMEOUT"},
+		{"buildpack-name", "BUILDPACK_NAME"},
+		{"buildpack-version", "BUILDPACK_VERSION"},
+		{"org", "ORG"},
+		{"space", "SPACE"},
+		{"app", "APP"},
+		{"concurrency", "CONCURRENCY"},
+		{"restart", "RESTART"},
+		{"deploymentTimeout", "DEPLOYMENT_TIMEOUT"},
+		{"spaceConfigLocation", "SPACE_CONFIG_LOCATION"},
+		{"sendEmailsForFailures", "SEND_EMAILS_FOR_FAILURES"},
 	} {
 		if explicit[setting.flagName] {
 			continue

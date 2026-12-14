@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
@@ -10,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -47,6 +49,8 @@ func TestApplyEnvDefaults(t *testing.T) {
 		flags.Int("concurrency", 4, "")
 		flags.Bool("restart", false, "")
 		flags.Duration("deploymentTimeout", 3*time.Minute, "")
+		flags.String("spaceConfigLocation", "", "")
+		flags.Bool("sendEmailsForFailures", true, "")
 		if err := flags.Parse(args); err != nil {
 			t.Fatal(err)
 		}
@@ -55,17 +59,19 @@ func TestApplyEnvDefaults(t *testing.T) {
 	t.Run("all settings", func(t *testing.T) {
 		flags := newFlags(t)
 		env := map[string]string{
-			"CF_API_ADDR":                    "https://api.example.test",
-			"CF_USER":                        "test-user",
-			"CF_PASSWORD":                    "test-password",
-			"APPRESTAGER_BUILDPACK_NAME":     "java_buildpack",
-			"APPRESTAGER_BUILDPACK_VERSION":  "current",
-			"APPRESTAGER_ORG":                "org",
-			"APPRESTAGER_SPACE":              "space",
-			"APPRESTAGER_APP":                "app",
-			"APPRESTAGER_CONCURRENCY":        "7",
-			"APPRESTAGER_RESTART":            "true",
-			"APPRESTAGER_DEPLOYMENT_TIMEOUT": "5m",
+			"CF_API_ADDR":              "https://api.example.test",
+			"CF_USER":                  "test-user",
+			"CF_PASSWORD":              "test-password",
+			"BUILDPACK_NAME":           "java_buildpack",
+			"BUILDPACK_VERSION":        "current",
+			"ORG":                      "org",
+			"SPACE":                    "space",
+			"APP":                      "app",
+			"CONCURRENCY":              "7",
+			"RESTART":                  "true",
+			"DEPLOYMENT_TIMEOUT":       "5m",
+			"SPACE_CONFIG_LOCATION":    "/config",
+			"SEND_EMAILS_FOR_FAILURES": "false",
 		}
 		if err := applyEnvDefaults(flags, func(key string) (string, bool) { value, ok := env[key]; return value, ok }); err != nil {
 			t.Fatal(err)
@@ -75,6 +81,8 @@ func TestApplyEnvDefaults(t *testing.T) {
 			"buildpack-name": "java_buildpack", "buildpack-version": "current", "org": "org",
 			"space": "space", "app": "app", "concurrency": "7",
 			"restart": "true", "deploymentTimeout": "5m0s",
+			"spaceConfigLocation":   "/config",
+			"sendEmailsForFailures": "false",
 		} {
 			if got := flags.Lookup(name).Value.String(); got != want {
 				t.Errorf("%s = %q, want %q", name, got, want)
@@ -82,11 +90,13 @@ func TestApplyEnvDefaults(t *testing.T) {
 		}
 	})
 	t.Run("explicit flags override environment", func(t *testing.T) {
-		flags := newFlags(t, "-cf-api-addr=https://cli.example.test", "-cf-user=cli-user", "-cf-password=cli-password", "-buildpack-name=", "-concurrency=2", "-restart=false", "-deploymentTimeout=1m")
+		flags := newFlags(t, "-cf-api-addr=https://cli.example.test", "-cf-user=cli-user", "-cf-password=cli-password", "-buildpack-name=", "-concurrency=2", "-restart=false", "-deploymentTimeout=1m", "-spaceConfigLocation=/cli-config", "-sendEmailsForFailures=false")
 		env := map[string]string{
 			"CF_API_ADDR": "https://env.example.test", "CF_USER": "env-user", "CF_PASSWORD": "env-password",
-			"APPRESTAGER_BUILDPACK_NAME": "java", "APPRESTAGER_CONCURRENCY": "invalid",
-			"APPRESTAGER_RESTART": "true", "APPRESTAGER_DEPLOYMENT_TIMEOUT": "5m",
+			"BUILDPACK_NAME": "java", "CONCURRENCY": "invalid",
+			"RESTART": "true", "DEPLOYMENT_TIMEOUT": "5m",
+			"SPACE_CONFIG_LOCATION":    "/env-config",
+			"SEND_EMAILS_FOR_FAILURES": "true",
 		}
 		if err := applyEnvDefaults(flags, func(key string) (string, bool) { value, ok := env[key]; return value, ok }); err != nil {
 			t.Fatal(err)
@@ -94,6 +104,8 @@ func TestApplyEnvDefaults(t *testing.T) {
 		for name, want := range map[string]string{
 			"cf-api-addr": "https://cli.example.test", "cf-user": "cli-user", "cf-password": "cli-password",
 			"buildpack-name": "", "concurrency": "2", "restart": "false", "deploymentTimeout": "1m0s",
+			"spaceConfigLocation":   "/cli-config",
+			"sendEmailsForFailures": "false",
 		} {
 			if got := flags.Lookup(name).Value.String(); got != want {
 				t.Errorf("%s = %q, want %q", name, got, want)
@@ -105,13 +117,13 @@ func TestApplyEnvDefaults(t *testing.T) {
 		if err := applyEnvDefaults(flags, func(string) (string, bool) { return "", false }); err != nil {
 			t.Fatal(err)
 		}
-		for name, want := range map[string]string{"concurrency": "4", "restart": "false", "deploymentTimeout": "3m0s"} {
+		for name, want := range map[string]string{"concurrency": "4", "restart": "false", "deploymentTimeout": "3m0s", "sendEmailsForFailures": "true"} {
 			if got := flags.Lookup(name).Value.String(); got != want {
 				t.Errorf("%s = %q, want %q", name, got, want)
 			}
 		}
 	})
-	for _, key := range []string{"APPRESTAGER_CONCURRENCY", "APPRESTAGER_RESTART", "APPRESTAGER_DEPLOYMENT_TIMEOUT"} {
+	for _, key := range []string{"CONCURRENCY", "RESTART", "DEPLOYMENT_TIMEOUT", "SEND_EMAILS_FOR_FAILURES"} {
 		t.Run("invalid "+key, func(t *testing.T) {
 			flags := newFlags(t)
 			err := applyEnvDefaults(flags, func(name string) (string, bool) { return "invalid", name == key })
@@ -312,7 +324,7 @@ func TestMainCurrentBuildpacks(t *testing.T) {
 			os.Args = append(os.Args, "-cf-api-addr="+api, "-cf-user=test-user", "-cf-password=test-password")
 		}
 		main()
-		return
+		os.Exit(0)
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -390,7 +402,7 @@ func TestMainCurrentBuildpacks(t *testing.T) {
 				cmd.Env = append(cmd.Env, "APPRESTAGER_TEST_CREDENTIAL_FLAGS="+server.URL, "CF_API_ADDR=not-a-url", "CF_USER=wrong-user", "CF_PASSWORD=wrong-password")
 			}
 			if tt.useEnv {
-				cmd.Env = append(cmd.Env, "APPRESTAGER_TEST_USE_ENV=1", "APPRESTAGER_BUILDPACK_VERSION=current")
+				cmd.Env = append(cmd.Env, "APPRESTAGER_TEST_USE_ENV=1", "BUILDPACK_VERSION=current")
 			}
 			output, err := cmd.CombinedOutput()
 			if (err != nil) != tt.wantErr {
@@ -403,6 +415,104 @@ func TestMainCurrentBuildpacks(t *testing.T) {
 			}
 			if strings.Contains(string(output), "restaging //current ") {
 				t.Errorf("current app should not be restaged:\n%s", output)
+			}
+		})
+	}
+}
+
+func TestMainFailureEmails(t *testing.T) {
+	for _, mode := range []string{"restage failure", "restart failure", "success", "missing contact", "emails disabled", "emails disabled invalid config"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			contact := "team@example.test"
+			if mode == "missing contact" {
+				contact = ""
+			}
+			if err := os.WriteFile(filepath.Join(root, "spaceConfig.yml"), []byte("org: org\nspace: space\nmetadata:\n  contact: "+contact+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/":
+					fmt.Fprintf(w, `{"links":{"uaa":{"href":%q},"login":{"href":%q}}}`, "http://"+r.Host, "http://"+r.Host)
+				case "/oauth/token":
+					fmt.Fprint(w, `{"access_token":"test-token","token_type":"bearer","expires_in":3600}`)
+				case "/v3/buildpacks":
+					fmt.Fprint(w, `{"resources":[{"name":"java_buildpack","filename":"java-v2.0.0.zip"}]}`)
+				case "/v3/apps":
+					fmt.Fprint(w, `{"resources":[{"guid":"app-1","name":"app","state":"STARTED","relationships":{"space":{"data":{"guid":"space-1"}}}}],"included":{"spaces":[{"guid":"space-1","name":"space","relationships":{"organization":{"data":{"guid":"org-1"}}}}],"organizations":[{"guid":"org-1","name":"org"}]}}`)
+				case "/v3/apps/app-1/droplets/current":
+					fmt.Fprint(w, `{"guid":"old-droplet","buildpacks":[{"name":"java_buildpack","version":"1.0.0"}]}`)
+				case "/v3/apps/app-1/packages":
+					if mode == "restage failure" || mode == "missing contact" || strings.HasPrefix(mode, "emails disabled") {
+						fmt.Fprint(w, `{"resources":[]}`)
+					} else {
+						fmt.Fprint(w, `{"resources":[{"guid":"package-1","type":"bits","data":{}}]}`)
+					}
+				case "/v3/builds":
+					fmt.Fprint(w, `{"guid":"build-1"}`)
+				case "/v3/builds/build-1":
+					fmt.Fprint(w, `{"guid":"build-1","state":"STAGED","droplet":{"guid":"new-droplet"}}`)
+				case "/v3/deployments":
+					if mode == "restart failure" {
+						w.WriteHeader(http.StatusBadRequest)
+						fmt.Fprint(w, `{"errors":[{"title":"CF-DeploymentFailed","detail":"deployment rejected"}]}`)
+					} else {
+						fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"FINALIZED","reason":"DEPLOYED"}}`)
+					}
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			cmd := exec.Command(os.Args[0], "-test.run=^TestMainCurrentBuildpacks$")
+			cmd.Env = append(os.Environ(),
+				"APPRESTAGER_TEST_MAIN=1", "APPRESTAGER_TEST_NAME=", "APPRESTAGER_TEST_USE_ENV=",
+				"APPRESTAGER_TEST_CREDENTIAL_FLAGS=", "CF_HOME="+t.TempDir(),
+				"CF_API_ADDR="+server.URL, "CF_USER=test-user", "CF_PASSWORD=test-password",
+				"SPACE_CONFIG_LOCATION="+root, "RESTART=true", "SEND_EMAILS_FOR_FAILURES=true")
+			if strings.HasPrefix(mode, "emails disabled") {
+				cmd.Env = append(cmd.Env, "SEND_EMAILS_FOR_FAILURES=false")
+			}
+			if mode == "emails disabled invalid config" {
+				cmd.Env = append(cmd.Env, "SPACE_CONFIG_LOCATION="+filepath.Join(root, "missing"))
+			}
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("run apprestager: %v\n%s", err, &stderr)
+			}
+			if mode == "success" || mode == "missing contact" || strings.HasPrefix(mode, "emails disabled") {
+				if stdout.Len() != 0 {
+					t.Fatalf("unexpected mail output: %s", &stdout)
+				}
+				if mode == "missing contact" && !strings.Contains(stderr.String(), "no metadata.contact configured for org/space") {
+					t.Fatalf("missing notification error: %s", &stderr)
+				}
+				if strings.HasPrefix(mode, "emails disabled") &&
+					(!strings.Contains(stderr.String(), "1 restages failed") || strings.Contains(stderr.String(), "failed to prepare failure email")) {
+					t.Fatalf("unexpected disabled notification behavior: %s", &stderr)
+				}
+				return
+			}
+			var messages []map[string]string
+			if err := json.Unmarshal(stdout.Bytes(), &messages); err != nil {
+				t.Fatalf("invalid mail JSON: %v\nstdout: %s\nstderr: %s", err, &stdout, &stderr)
+			}
+			if len(messages) != 1 {
+				t.Fatalf("got %d emails, want 1", len(messages))
+			}
+			message := messages[0]
+			wantError := "no READY package"
+			if mode == "restart failure" {
+				wantError = "rolling restart app app failed"
+			}
+			if len(message) != 4 || message["to"] != contact ||
+				!strings.Contains(message["subject"], "org/space/app") ||
+				!strings.Contains(message["message"], wantError) {
+				t.Errorf("unexpected mail: %v", message)
 			}
 		})
 	}

@@ -18,14 +18,16 @@ Every option can also be supplied through an environment variable:
 | `-cf-api-addr` | `CF_API_ADDR` | required |
 | `-cf-user` | `CF_USER` | required |
 | `-cf-password` | `CF_PASSWORD` | required |
-| `-buildpack-name` | `APPRESTAGER_BUILDPACK_NAME` | empty |
-| `-buildpack-version` | `APPRESTAGER_BUILDPACK_VERSION` | empty |
-| `-org` | `APPRESTAGER_ORG` | empty |
-| `-space` | `APPRESTAGER_SPACE` | empty |
-| `-app` | `APPRESTAGER_APP` | empty |
-| `-concurrency` | `APPRESTAGER_CONCURRENCY` | `4` |
-| `-restart` | `APPRESTAGER_RESTART` | `false` |
-| `-deploymentTimeout` | `APPRESTAGER_DEPLOYMENT_TIMEOUT` | `3m` |
+| `-buildpack-name` | `BUILDPACK_NAME` | empty |
+| `-buildpack-version` | `BUILDPACK_VERSION` | empty |
+| `-org` | `ORG` | empty |
+| `-space` | `SPACE` | empty |
+| `-app` | `APP` | empty |
+| `-concurrency` | `CONCURRENCY` | `4` |
+| `-restart` | `RESTART` | `false` |
+| `-deploymentTimeout` | `DEPLOYMENT_TIMEOUT` | `3m` |
+| `-spaceConfigLocation` | `SPACE_CONFIG_LOCATION` | empty (notifications disabled) |
+| `-sendEmailsForFailures` | `SEND_EMAILS_FOR_FAILURES` | `true` |
 
 Explicit flags override their corresponding environment variables. Boolean
 values use Go's standard flag syntax, and durations use units such as `3m` or
@@ -51,3 +53,20 @@ Rolling deployments use `max_in_flight=1`. The `-deploymentTimeout` duration
 defaults to `3m` and limits the time without deployment health progress, not the
 total rollout time. If the timeout expires, apprestager requests cancellation
 of the deployment and reports an error.
+
+To prepare emails when an app restage or rolling restart fails, set
+`-spaceConfigLocation /path/to/orgs-spaces/config`. The separate `mail` package
+recursively loads `spaceConfig.yml` files, matches their `org` and `space` fields
+to the failed app, and uses `metadata.contact` as the recipient. Configuration
+read/parse errors and duplicate org/space entries stop the scan before restaging.
+Missing contacts are reported when preparing a notification.
+
+Set `SEND_EMAILS_FOR_FAILURES=false` or `-sendEmailsForFailures=false` to
+disable all failure emails, even when `spaceConfigLocation` is configured.
+When disabled, space configuration files are not loaded.
+
+Logs are written to stderr. Failure emails are emitted to stdout as a JSON
+array with `to`, `cc`, `subject`, and `message` fields for a Concourse mail
+resource to deliver; the tool does not send SMTP mail itself. Each failure
+email includes the org, space, app, and error details. Nothing is written to
+stdout when there are no notification emails.
