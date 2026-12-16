@@ -16,6 +16,7 @@ Every option can also be supplied through an environment variable:
 | Flag | Environment variable | Default |
 | --- | --- | --- |
 | `-cf-api-addr` | `CF_API_ADDR` | required |
+| `-cfenv` | `CFENV` | empty |
 | `-cf-user` | `CF_USER` | required |
 | `-cf-password` | `CF_PASSWORD` | required |
 | `-buildpack-name` | `BUILDPACK_NAME` | empty |
@@ -68,5 +69,6 @@ When disabled, space configuration files are not loaded.
 Logs are written to stderr. Failure emails are emitted to stdout as a JSON
 array with `to`, `cc`, `subject`, and `message` fields for a Concourse mail
 resource to deliver; the tool does not send SMTP mail itself. Each failure
-email includes the org, space, app, and error details. Nothing is written to
+email includes the org, space, app, and error details. Set `CFENV` or `-cfenv`
+to include the CF environment in the subject and message. Nothing is written to
 stdout when there are no notification emails.

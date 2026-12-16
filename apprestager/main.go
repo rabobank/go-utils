@@ -43,6 +43,7 @@ func init() {
 
 func main() {
 	cfAPIAddr := flag.String("cf-api-addr", "", "CF API URL (or CF_API_ADDR)")
+	cfEnv := flag.String("cfenv", "", "CF environment name for failure emails (or CFENV)")
 	cfUser := flag.String("cf-user", "", "CF user name (or CF_USER)")
 	cfPassword := flag.String("cf-password", "", "CF password (prefer CF_PASSWORD)")
 	buildpackName := flag.String("buildpack-name", "", "optional buildpack name to target")
@@ -69,7 +70,7 @@ func main() {
 	var notifications *mail.Notifications
 	if *sendEmailsForFailures && strings.TrimSpace(*spaceConfigLocation) != "" {
 		var err error
-		notifications, err = mail.New(*spaceConfigLocation)
+		notifications, err = mail.NewWithEnvironment(*spaceConfigLocation, *cfEnv)
 		if err != nil {
 			log.Fatalf("failed to configure failure emails: %v", err)
 		}
@@ -246,6 +247,7 @@ func applyEnvDefaults(flags *flag.FlagSet, lookupEnv func(string) (string, bool)
 		envName  string
 	}{
 		{"cf-api-addr", "CF_API_ADDR"},
+		{"cfenv", "CFENV"},
 		{"cf-user", "CF_USER"},
 		{"cf-password", "CF_PASSWORD"},
 		{"buildpack-name", "BUILDPACK_NAME"},

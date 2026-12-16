@@ -39,6 +39,7 @@ func TestApplyEnvDefaults(t *testing.T) {
 		t.Helper()
 		flags := flag.NewFlagSet("test", flag.ContinueOnError)
 		flags.String("cf-api-addr", "", "")
+		flags.String("cfenv", "", "")
 		flags.String("cf-user", "", "")
 		flags.String("cf-password", "", "")
 		flags.String("buildpack-name", "", "")
@@ -60,6 +61,7 @@ func TestApplyEnvDefaults(t *testing.T) {
 		flags := newFlags(t)
 		env := map[string]string{
 			"CF_API_ADDR":              "https://api.example.test",
+			"CFENV":                    "production",
 			"CF_USER":                  "test-user",
 			"CF_PASSWORD":              "test-password",
 			"BUILDPACK_NAME":           "java_buildpack",
@@ -78,6 +80,7 @@ func TestApplyEnvDefaults(t *testing.T) {
 		}
 		for name, want := range map[string]string{
 			"cf-api-addr": "https://api.example.test", "cf-user": "test-user", "cf-password": "test-password",
+			"cfenv":          "production",
 			"buildpack-name": "java_buildpack", "buildpack-version": "current", "org": "org",
 			"space": "space", "app": "app", "concurrency": "7",
 			"restart": "true", "deploymentTimeout": "5m0s",
@@ -90,9 +93,10 @@ func TestApplyEnvDefaults(t *testing.T) {
 		}
 	})
 	t.Run("explicit flags override environment", func(t *testing.T) {
-		flags := newFlags(t, "-cf-api-addr=https://cli.example.test", "-cf-user=cli-user", "-cf-password=cli-password", "-buildpack-name=", "-concurrency=2", "-restart=false", "-deploymentTimeout=1m", "-spaceConfigLocation=/cli-config", "-sendEmailsForFailures=false")
+		flags := newFlags(t, "-cf-api-addr=https://cli.example.test", "-cfenv=cli-env", "-cf-user=cli-user", "-cf-password=cli-password", "-buildpack-name=", "-concurrency=2", "-restart=false", "-deploymentTimeout=1m", "-spaceConfigLocation=/cli-config", "-sendEmailsForFailures=false")
 		env := map[string]string{
 			"CF_API_ADDR": "https://env.example.test", "CF_USER": "env-user", "CF_PASSWORD": "env-password",
+			"CFENV":          "env-env",
 			"BUILDPACK_NAME": "java", "CONCURRENCY": "invalid",
 			"RESTART": "true", "DEPLOYMENT_TIMEOUT": "5m",
 			"SPACE_CONFIG_LOCATION":    "/env-config",
@@ -103,6 +107,7 @@ func TestApplyEnvDefaults(t *testing.T) {
 		}
 		for name, want := range map[string]string{
 			"cf-api-addr": "https://cli.example.test", "cf-user": "cli-user", "cf-password": "cli-password",
+			"cfenv":          "cli-env",
 			"buildpack-name": "", "concurrency": "2", "restart": "false", "deploymentTimeout": "1m0s",
 			"spaceConfigLocation":   "/cli-config",
 			"sendEmailsForFailures": "false",
@@ -472,7 +477,7 @@ func TestMainFailureEmails(t *testing.T) {
 				"APPRESTAGER_TEST_MAIN=1", "APPRESTAGER_TEST_NAME=", "APPRESTAGER_TEST_USE_ENV=",
 				"APPRESTAGER_TEST_CREDENTIAL_FLAGS=", "CF_HOME="+t.TempDir(),
 				"CF_API_ADDR="+server.URL, "CF_USER=test-user", "CF_PASSWORD=test-password",
-				"SPACE_CONFIG_LOCATION="+root, "RESTART=true", "SEND_EMAILS_FOR_FAILURES=true")
+				"SPACE_CONFIG_LOCATION="+root, "RESTART=true", "SEND_EMAILS_FOR_FAILURES=true", "CFENV=production")
 			if strings.HasPrefix(mode, "emails disabled") {
 				cmd.Env = append(cmd.Env, "SEND_EMAILS_FOR_FAILURES=false")
 			}
@@ -511,6 +516,8 @@ func TestMainFailureEmails(t *testing.T) {
 			}
 			if len(message) != 4 || message["to"] != contact ||
 				!strings.Contains(message["subject"], "org/space/app") ||
+				!strings.Contains(message["subject"], "[production]") ||
+				!strings.Contains(message["message"], "CF environment: production") ||
 				!strings.Contains(message["message"], wantError) {
 				t.Errorf("unexpected mail: %v", message)
 			}

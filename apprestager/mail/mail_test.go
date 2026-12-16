@@ -71,6 +71,47 @@ func TestFailureEmails(t *testing.T) {
 	}
 }
 
+func TestFailureEmailEnvironment(t *testing.T) {
+	root := t.TempDir()
+	writeConfig(t, root, "space", "org: org\nspace: space\nmetadata:\n  contact: team@example.test\n")
+	for _, tt := range []struct {
+		name, environment, subject, message string
+	}{
+		{
+			name:        "configured",
+			environment: " production ",
+			subject:     "[production] App restage/restart failed: org/space/app",
+			message:     "CF environment: production\n\nRestaging or restarting app app in org org, space space failed.\n\nError: failed\n",
+		},
+		{
+			name:    "unset",
+			subject: "App restage/restart failed: org/space/app",
+			message: "Restaging or restarting app app in org org, space space failed.\n\nError: failed\n",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			n, err := NewWithEnvironment(root, tt.environment)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := n.AddFailure("org", "space", "app", errors.New("failed")); err != nil {
+				t.Fatal(err)
+			}
+			var output bytes.Buffer
+			if err := n.Write(&output); err != nil {
+				t.Fatal(err)
+			}
+			var messages []Message
+			if err := json.Unmarshal(output.Bytes(), &messages); err != nil {
+				t.Fatal(err)
+			}
+			if len(messages) != 1 || messages[0].Subject != tt.subject || messages[0].Message != tt.message {
+				t.Fatalf("unexpected messages: %+v", messages)
+			}
+		})
+	}
+}
+
 type failingWriter struct{}
 
 func (failingWriter) Write([]byte) (int, error) {

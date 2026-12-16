@@ -27,11 +27,16 @@ type spaceKey struct {
 
 type Notifications struct {
 	contacts map[spaceKey]string
+	cfEnv    string
 	mu       sync.Mutex
 	messages []Message
 }
 
 func New(spaceConfigLocation string) (*Notifications, error) {
+	return NewWithEnvironment(spaceConfigLocation, "")
+}
+
+func NewWithEnvironment(spaceConfigLocation, cfEnv string) (*Notifications, error) {
 	info, err := os.Stat(spaceConfigLocation)
 	if err != nil {
 		return nil, fmt.Errorf("access space config location: %w", err)
@@ -39,7 +44,7 @@ func New(spaceConfigLocation string) (*Notifications, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("space config location %q is not a directory", spaceConfigLocation)
 	}
-	n := &Notifications{contacts: make(map[spaceKey]string)}
+	n := &Notifications{contacts: make(map[spaceKey]string), cfEnv: strings.TrimSpace(cfEnv)}
 	err = filepath.WalkDir(spaceConfigLocation, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -92,6 +97,10 @@ func (n *Notifications) AddFailure(org, space, app string, failure error) error 
 		To:      contact,
 		Subject: fmt.Sprintf("App restage/restart failed: %s/%s/%s", org, space, app),
 		Message: fmt.Sprintf("Restaging or restarting app %s in org %s, space %s failed.\n\nError: %s\n", app, org, space, failure),
+	}
+	if n.cfEnv != "" {
+		message.Subject = fmt.Sprintf("[%s] %s", n.cfEnv, message.Subject)
+		message.Message = fmt.Sprintf("CF environment: %s\n\n%s", n.cfEnv, message.Message)
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
