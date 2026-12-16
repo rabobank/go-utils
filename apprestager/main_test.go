@@ -163,11 +163,11 @@ func TestConfigFromCredentialsAuthenticationFailure(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/":
-			fmt.Fprintf(w, `{"links":{"uaa":{"href":%q},"login":{"href":%q}}}`, "http://"+r.Host, "http://"+r.Host)
+			_, _ = fmt.Fprintf(w, `{"links":{"uaa":{"href":%q},"login":{"href":%q}}}`, "http://"+r.Host, "http://"+r.Host)
 		case "/oauth/token":
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
-			fmt.Fprint(w, `{"error":"invalid_grant"}`)
+			_, _ = fmt.Fprint(w, `{"error":"invalid_grant"}`)
 		default:
 			t.Errorf("unexpected request: %s", r.URL)
 			http.NotFound(w, r)
@@ -335,7 +335,7 @@ func TestMainCurrentBuildpacks(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/":
-			fmt.Fprintf(w, `{"links":{"uaa":{"href":%q},"login":{"href":%q}}}`, "http://"+r.Host, "http://"+r.Host)
+			_, _ = fmt.Fprintf(w, `{"links":{"uaa":{"href":%q},"login":{"href":%q}}}`, "http://"+r.Host, "http://"+r.Host)
 		case "/oauth/token":
 			if err := r.ParseForm(); err != nil {
 				t.Errorf("parse token request: %v", err)
@@ -345,26 +345,26 @@ func TestMainCurrentBuildpacks(t *testing.T) {
 				http.Error(w, "invalid grant", http.StatusBadRequest)
 				return
 			}
-			fmt.Fprint(w, `{"access_token":"test-token","token_type":"bearer","expires_in":3600}`)
+			_, _ = fmt.Fprint(w, `{"access_token":"test-token","token_type":"bearer","expires_in":3600}`)
 		case "/v3/buildpacks":
-			fmt.Fprint(w, `{"resources":[
+			_, _ = fmt.Fprint(w, `{"resources":[
 				{"name":"java_buildpack","filename":"java_buildpack-cflinuxfs5-v5.1.4.zip"},
 				{"name":"ruby_buildpack","filename":"ruby_buildpack-cflinuxfs5-v2.0.0.zip"},
 				{"name":"unknown_buildpack","filename":null}]}`)
 		case "/v3/apps":
-			fmt.Fprint(w, `{"resources":[{"guid":"java-old","name":"java-old"},{"guid":"ruby-old","name":"ruby-old"},{"guid":"current","name":"current"},{"guid":"unknown","name":"unknown"},{"guid":"no-version","name":"no-version"}],"included":{}}`)
+			_, _ = fmt.Fprint(w, `{"resources":[{"guid":"java-old","name":"java-old"},{"guid":"ruby-old","name":"ruby-old"},{"guid":"current","name":"current"},{"guid":"unknown","name":"unknown"},{"guid":"no-version","name":"no-version"}],"included":{}}`)
 		case "/v3/apps/java-old/droplets/current":
-			fmt.Fprint(w, `{"guid":"d1","buildpacks":[{"name":"java_buildpack","version":"5.0.0"}]}`)
+			_, _ = fmt.Fprint(w, `{"guid":"d1","buildpacks":[{"name":"java_buildpack","version":"5.0.0"}]}`)
 		case "/v3/apps/ruby-old/droplets/current":
-			fmt.Fprint(w, `{"guid":"d2","buildpacks":[{"name":"ruby_buildpack","version":"1.0.0"}]}`)
+			_, _ = fmt.Fprint(w, `{"guid":"d2","buildpacks":[{"name":"ruby_buildpack","version":"1.0.0"}]}`)
 		case "/v3/apps/current/droplets/current":
-			fmt.Fprint(w, `{"guid":"d3","buildpacks":[{"name":"java_buildpack","version":"5.1.4"},{"name":"ruby_buildpack","version":"2.0.0"}]}`)
+			_, _ = fmt.Fprint(w, `{"guid":"d3","buildpacks":[{"name":"java_buildpack","version":"5.1.4"},{"name":"ruby_buildpack","version":"2.0.0"}]}`)
 		case "/v3/apps/unknown/droplets/current":
-			fmt.Fprint(w, `{"guid":"d4","buildpacks":[{"name":"unknown_buildpack","version":"1.0.0"}]}`)
+			_, _ = fmt.Fprint(w, `{"guid":"d4","buildpacks":[{"name":"unknown_buildpack","version":"1.0.0"}]}`)
 		case "/v3/apps/no-version/droplets/current":
-			fmt.Fprint(w, `{"guid":"d5","buildpacks":[{"name":"java_buildpack"}]}`)
+			_, _ = fmt.Fprint(w, `{"guid":"d5","buildpacks":[{"name":"java_buildpack"}]}`)
 		case "/v3/apps/java-old/packages", "/v3/apps/ruby-old/packages", "/v3/apps/unknown/packages", "/v3/apps/no-version/packages":
-			fmt.Fprint(w, `{"resources":[]}`)
+			_, _ = fmt.Fprint(w, `{"resources":[]}`)
 		default:
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
 			http.Error(w, "unexpected request", http.StatusBadRequest)
@@ -440,31 +440,31 @@ func TestMainFailureEmails(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				switch r.URL.Path {
 				case "/":
-					fmt.Fprintf(w, `{"links":{"uaa":{"href":%q},"login":{"href":%q}}}`, "http://"+r.Host, "http://"+r.Host)
+					_, _ = fmt.Fprintf(w, `{"links":{"uaa":{"href":%q},"login":{"href":%q}}}`, "http://"+r.Host, "http://"+r.Host)
 				case "/oauth/token":
-					fmt.Fprint(w, `{"access_token":"test-token","token_type":"bearer","expires_in":3600}`)
+					_, _ = fmt.Fprint(w, `{"access_token":"test-token","token_type":"bearer","expires_in":3600}`)
 				case "/v3/buildpacks":
-					fmt.Fprint(w, `{"resources":[{"name":"java_buildpack","filename":"java-v2.0.0.zip"}]}`)
+					_, _ = fmt.Fprint(w, `{"resources":[{"name":"java_buildpack","filename":"java-v2.0.0.zip"}]}`)
 				case "/v3/apps":
-					fmt.Fprint(w, `{"resources":[{"guid":"app-1","name":"app","state":"STARTED","relationships":{"space":{"data":{"guid":"space-1"}}}}],"included":{"spaces":[{"guid":"space-1","name":"space","relationships":{"organization":{"data":{"guid":"org-1"}}}}],"organizations":[{"guid":"org-1","name":"org"}]}}`)
+					_, _ = fmt.Fprint(w, `{"resources":[{"guid":"app-1","name":"app","state":"STARTED","relationships":{"space":{"data":{"guid":"space-1"}}}}],"included":{"spaces":[{"guid":"space-1","name":"space","relationships":{"organization":{"data":{"guid":"org-1"}}}}],"organizations":[{"guid":"org-1","name":"org"}]}}`)
 				case "/v3/apps/app-1/droplets/current":
-					fmt.Fprint(w, `{"guid":"old-droplet","buildpacks":[{"name":"java_buildpack","version":"1.0.0"}]}`)
+					_, _ = fmt.Fprint(w, `{"guid":"old-droplet","buildpacks":[{"name":"java_buildpack","version":"1.0.0"}]}`)
 				case "/v3/apps/app-1/packages":
 					if mode == "restage failure" || mode == "missing contact" || strings.HasPrefix(mode, "emails disabled") {
-						fmt.Fprint(w, `{"resources":[]}`)
+						_, _ = fmt.Fprint(w, `{"resources":[]}`)
 					} else {
-						fmt.Fprint(w, `{"resources":[{"guid":"package-1","type":"bits","data":{}}]}`)
+						_, _ = fmt.Fprint(w, `{"resources":[{"guid":"package-1","type":"bits","data":{}}]}`)
 					}
 				case "/v3/builds":
-					fmt.Fprint(w, `{"guid":"build-1"}`)
+					_, _ = fmt.Fprint(w, `{"guid":"build-1"}`)
 				case "/v3/builds/build-1":
-					fmt.Fprint(w, `{"guid":"build-1","state":"STAGED","droplet":{"guid":"new-droplet"}}`)
+					_, _ = fmt.Fprint(w, `{"guid":"build-1","state":"STAGED","droplet":{"guid":"new-droplet"}}`)
 				case "/v3/deployments":
 					if mode == "restart failure" {
 						w.WriteHeader(http.StatusBadRequest)
-						fmt.Fprint(w, `{"errors":[{"title":"CF-DeploymentFailed","detail":"deployment rejected"}]}`)
+						_, _ = fmt.Fprint(w, `{"errors":[{"title":"CF-DeploymentFailed","detail":"deployment rejected"}]}`)
 					} else {
-						fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"FINALIZED","reason":"DEPLOYED"}}`)
+						_, _ = fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"FINALIZED","reason":"DEPLOYED"}}`)
 					}
 				default:
 					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
@@ -551,9 +551,9 @@ func TestRollingRestart(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				switch {
 				case r.URL.Path == "/":
-					fmt.Fprintf(w, `{"links":{"uaa":{"href":%q},"login":{"href":%q}}}`, "http://"+r.Host, "http://"+r.Host)
+					_, _ = fmt.Fprintf(w, `{"links":{"uaa":{"href":%q},"login":{"href":%q}}}`, "http://"+r.Host, "http://"+r.Host)
 				case r.URL.Path == "/oauth/token":
-					fmt.Fprint(w, `{"access_token":"test-token","token_type":"bearer","expires_in":3600}`)
+					_, _ = fmt.Fprint(w, `{"access_token":"test-token","token_type":"bearer","expires_in":3600}`)
 				case r.Method == http.MethodPost && r.URL.Path == "/v3/deployments":
 					var create resource.DeploymentCreate
 					if err := json.NewDecoder(r.Body).Decode(&create); err != nil {
@@ -570,7 +570,7 @@ func TestRollingRestart(t *testing.T) {
 						return
 					}
 					start = time.Now()
-					fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"ACTIVE","reason":"DEPLOYING","details":{"last_successful_healthcheck":"2026-01-01T00:00:00Z"}}}`)
+					_, _ = fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"ACTIVE","reason":"DEPLOYING","details":{"last_successful_healthcheck":"2026-01-01T00:00:00Z"}}}`)
 				case r.Method == http.MethodGet && r.URL.Path == "/v3/deployments/deployment-1":
 					switch tt.mode {
 					case "stalled poll":
@@ -578,26 +578,26 @@ func TestRollingRestart(t *testing.T) {
 					case "poll error":
 						http.Error(w, "poll failed", http.StatusInternalServerError)
 					case "deployed":
-						fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"FINALIZED","reason":"DEPLOYED"}}`)
+						_, _ = fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"FINALIZED","reason":"DEPLOYED"}}`)
 					case "canceled", "superseded":
-						fmt.Fprintf(w, `{"guid":"deployment-1","status":{"value":"FINALIZED","reason":%q}}`, strings.ToUpper(tt.mode))
+						_, _ = fmt.Fprintf(w, `{"guid":"deployment-1","status":{"value":"FINALIZED","reason":%q}}`, strings.ToUpper(tt.mode))
 					case "progress":
 						if time.Since(start) >= timeout+timeout/4 {
-							fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"FINALIZED","reason":"DEPLOYED"}}`)
+							_, _ = fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"FINALIZED","reason":"DEPLOYED"}}`)
 						} else if time.Since(start) >= timeout/2 {
-							fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"ACTIVE","reason":"DEPLOYING","details":{"last_successful_healthcheck":"2026-01-01T00:00:01Z"}}}`)
+							_, _ = fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"ACTIVE","reason":"DEPLOYING","details":{"last_successful_healthcheck":"2026-01-01T00:00:01Z"}}}`)
 						} else {
-							fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"ACTIVE","reason":"DEPLOYING","details":{"last_successful_healthcheck":"2026-01-01T00:00:00Z"}}}`)
+							_, _ = fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"ACTIVE","reason":"DEPLOYING","details":{"last_successful_healthcheck":"2026-01-01T00:00:00Z"}}}`)
 						}
 					default:
-						fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"ACTIVE","reason":"DEPLOYING","details":{"last_successful_healthcheck":"2026-01-01T00:00:00Z"}}}`)
+						_, _ = fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"ACTIVE","reason":"DEPLOYING","details":{"last_successful_healthcheck":"2026-01-01T00:00:00Z"}}}`)
 					}
 				case r.Method == http.MethodPost && r.URL.Path == "/v3/deployments/deployment-1/actions/cancel":
 					canceled.Store(true)
 					if tt.mode == "cancel error" {
 						http.Error(w, "cancel failed", http.StatusInternalServerError)
 					} else {
-						fmt.Fprint(w, `{}`)
+						_, _ = fmt.Fprint(w, `{}`)
 					}
 				default:
 					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
@@ -645,25 +645,25 @@ func TestRestageAppDropletHandling(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				switch {
 				case r.URL.Path == "/":
-					fmt.Fprintf(w, `{"links":{"uaa":{"href":%q},"login":{"href":%q}}}`, "http://"+r.Host, "http://"+r.Host)
+					_, _ = fmt.Fprintf(w, `{"links":{"uaa":{"href":%q},"login":{"href":%q}}}`, "http://"+r.Host, "http://"+r.Host)
 				case r.URL.Path == "/oauth/token":
-					fmt.Fprint(w, `{"access_token":"test-token","token_type":"bearer","expires_in":3600}`)
+					_, _ = fmt.Fprint(w, `{"access_token":"test-token","token_type":"bearer","expires_in":3600}`)
 				case r.Method == http.MethodGet && r.URL.Path == "/v3/apps/app-1/packages":
-					fmt.Fprint(w, `{"resources":[{"guid":"package-1","type":"bits","data":{}}]}`)
+					_, _ = fmt.Fprint(w, `{"resources":[{"guid":"package-1","type":"bits","data":{}}]}`)
 				case r.Method == http.MethodPost && r.URL.Path == "/v3/builds":
-					fmt.Fprint(w, `{"guid":"build-1"}`)
+					_, _ = fmt.Fprint(w, `{"guid":"build-1"}`)
 				case r.Method == http.MethodGet && r.URL.Path == "/v3/builds/build-1":
-					fmt.Fprint(w, `{"guid":"build-1","state":"STAGED","droplet":{"guid":"new-droplet"}}`)
+					_, _ = fmt.Fprint(w, `{"guid":"build-1","state":"STAGED","droplet":{"guid":"new-droplet"}}`)
 				case r.Method == http.MethodPatch && r.URL.Path == "/v3/apps/app-1/relationships/current_droplet":
 					associated.Store(true)
-					fmt.Fprint(w, `{"data":{"guid":"new-droplet"}}`)
+					_, _ = fmt.Fprint(w, `{"data":{"guid":"new-droplet"}}`)
 				case r.Method == http.MethodPost && r.URL.Path == "/v3/deployments":
 					deployed.Store(true)
 					var create resource.DeploymentCreate
 					if err := json.NewDecoder(r.Body).Decode(&create); err != nil || create.Droplet == nil || create.Droplet.GUID != "new-droplet" {
 						t.Errorf("unexpected deployment droplet: %+v, error: %v", create.Droplet, err)
 					}
-					fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"FINALIZED","reason":"DEPLOYED"}}`)
+					_, _ = fmt.Fprint(w, `{"guid":"deployment-1","status":{"value":"FINALIZED","reason":"DEPLOYED"}}`)
 				default:
 					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
 					http.Error(w, "unexpected request", http.StatusBadRequest)
@@ -696,10 +696,10 @@ func targetTestClient(t *testing.T, requests []expectedRequest) *client.Client {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/":
-			fmt.Fprintf(w, `{"links":{"uaa":{"href":%q},"login":{"href":%q}}}`, "http://"+r.Host, "http://"+r.Host)
+			_, _ = fmt.Fprintf(w, `{"links":{"uaa":{"href":%q},"login":{"href":%q}}}`, "http://"+r.Host, "http://"+r.Host)
 			return
 		case "/oauth/token":
-			fmt.Fprint(w, `{"access_token":"test-token","token_type":"bearer","expires_in":3600}`)
+			_, _ = fmt.Fprint(w, `{"access_token":"test-token","token_type":"bearer","expires_in":3600}`)
 			return
 		}
 		index := int(count.Add(1)) - 1
@@ -722,7 +722,7 @@ func targetTestClient(t *testing.T, requests []expectedRequest) *client.Client {
 		if want.status != 0 {
 			w.WriteHeader(want.status)
 		}
-		fmt.Fprint(w, want.response)
+		_, _ = fmt.Fprint(w, want.response)
 	}))
 	t.Cleanup(server.Close)
 	t.Cleanup(func() {
