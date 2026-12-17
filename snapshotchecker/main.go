@@ -6,15 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/service/rds"
-	"github.com/aws/aws-sdk-go-v2/service/rds/types"
-	"gopkg.in/yaml.v3"
 	"log"
 	"os"
 	"path/filepath"
 	"strconv"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/rds"
+	"github.com/aws/aws-sdk-go-v2/service/rds/types"
+	"gopkg.in/yaml.v3"
 )
 
 type SpaceConfig struct {
@@ -121,7 +122,7 @@ func createAlert(dbInstance types.DBInstance) {
 		}
 	}
 	if spaceConfig, found := orgsSpaces[fmt.Sprintf("%s/%s", org, space)]; found {
-		log.Printf("  Alerting org: %s, space: %s contact: %s\n", org, space, spaceConfig.Metadata.Contact)
+		log.Printf("  Alerting DB name: %s with status %s, org: %s, space: %s contact: %s\n", *dbInstance.DBInstanceIdentifier, *dbInstance.DBInstanceStatus, org, space, spaceConfig.Metadata.Contact)
 		subject := fmt.Sprintf("RDS Snapshot alert for org: %s, space: %s, DB: %s, Service Instance: %s", org, space, *dbInstance.DBInstanceIdentifier, serviceInstance)
 		body := fmt.Sprintf("The most recent snapshot for RDS instance %s (org: %s, space: %s, service instance: %s) is older than %d days.\n", *dbInstance.DBInstanceIdentifier, org, space, serviceInstance, thresholdDays)
 		body += fmt.Sprintf("Contact team Panzer for more details.\n")
