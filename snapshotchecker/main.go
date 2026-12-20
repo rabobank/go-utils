@@ -100,7 +100,7 @@ func main() {
 func createAlert(dbInstance types.DBInstance) {
 	if dbInstance.DBInstanceStatus == nil {
 		log.Printf("DB instance %s has no status; continuing alert evaluation", *dbInstance.DBInstanceIdentifier)
-	} else if *dbInstance.DBInstanceStatus == "stopped" {
+	} else if *dbInstance.DBInstanceStatus == "stopped" || *dbInstance.DBInstanceStatus == "deleting" {
 		return
 	}
 
