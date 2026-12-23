@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -425,6 +426,75 @@ func TestMainCurrentBuildpacks(t *testing.T) {
 	}
 }
 
+func TestMainConcurrentSuccessCounts(t *testing.T) {
+	var arrivals atomic.Int32
+	ready := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/":
+			_, _ = fmt.Fprintf(w, `{"links":{"uaa":{"href":%q},"login":{"href":%q}}}`, "http://"+r.Host, "http://"+r.Host)
+		case r.URL.Path == "/oauth/token":
+			_, _ = fmt.Fprint(w, `{"access_token":"test-token","token_type":"bearer","expires_in":3600}`)
+		case r.URL.Path == "/v3/buildpacks":
+			_, _ = fmt.Fprint(w, `{"resources":[{"name":"java","filename":"java-v2.0.0.zip"}]}`)
+		case r.URL.Path == "/v3/apps":
+			_, _ = fmt.Fprint(w, `{"resources":[{"guid":"a","name":"a"},{"guid":"b","name":"b"},{"guid":"c","name":"c"},{"guid":"failure","name":"failure"}],"included":{}}`)
+		case strings.HasSuffix(r.URL.Path, "/droplets/current"):
+			_, _ = fmt.Fprint(w, `{"guid":"old","buildpacks":[{"name":"java","version":"1.0.0"}]}`)
+		case r.URL.Path == "/v3/apps/failure/packages":
+			_, _ = fmt.Fprint(w, `{"resources":[]}`)
+		case strings.HasSuffix(r.URL.Path, "/packages"):
+			_, _ = fmt.Fprint(w, `{"resources":[{"guid":"package","type":"bits","data":{}}]}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/v3/builds":
+			_, _ = fmt.Fprint(w, `{"guid":"build"}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/v3/builds/build":
+			_, _ = fmt.Fprint(w, `{"guid":"build","state":"STAGED","droplet":{"guid":"new"}}`)
+		case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/relationships/current_droplet"):
+			if arrivals.Add(1) == 3 {
+				close(ready)
+			}
+			select {
+			case <-ready:
+				_, _ = fmt.Fprint(w, `{"data":{"guid":"new"}}`)
+			case <-r.Context().Done():
+			}
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMainCurrentBuildpacks$")
+	cmd.Env = append(os.Environ(),
+		"APPRESTAGER_TEST_MAIN=1", "APPRESTAGER_TEST_NAME=", "APPRESTAGER_TEST_USE_ENV=",
+		"APPRESTAGER_TEST_CREDENTIAL_FLAGS=", "CF_HOME="+t.TempDir(),
+		"CF_API_ADDR="+server.URL, "CF_USER=test-user", "CF_PASSWORD=test-password",
+		"CONCURRENCY=4", "ORG=", "SPACE=", "APP=", "BUILDPACK_NAME=", "RESTART=false", "DEPLOYMENT_TIMEOUT=1m",
+		"SPACE_CONFIG_LOCATION=", "SEND_EMAILS_FOR_FAILURES=false")
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("run apprestager: %v\n%s", err, output)
+	}
+	matches := regexp.MustCompile(`(\d+) - completed restage //([abc])\b`).FindAllStringSubmatch(string(output), -1)
+	if len(matches) != 3 {
+		t.Fatalf("got %d completion logs, want 3:\n%s", len(matches), output)
+	}
+	seen := make(map[string]bool)
+	for i, match := range matches {
+		if match[1] != fmt.Sprint(i+1) || seen[match[2]] {
+			t.Errorf("unexpected completion log %q", match[0])
+		}
+		seen[match[2]] = true
+	}
+	if !strings.Contains(string(output), "3 restages performed, 1 restages failed") {
+		t.Errorf("unexpected summary:\n%s", output)
+	}
+}
+
 func TestMainFailureEmails(t *testing.T) {
 	for _, mode := range []string{"restage failure", "restart failure", "success", "missing contact", "emails disabled", "emails disabled invalid config"} {
 		t.Run(mode, func(t *testing.T) {
@@ -678,7 +748,7 @@ func TestRestageAppDropletHandling(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = restageApp(0, context.Background(), cfClient, &resource.App{Resource: resource.Resource{GUID: "app-1"}, Name: "app", State: tt.state}, "org", "space", "old-droplet", "", "", tt.restart, time.Second)
+			err = restageApp(context.Background(), cfClient, &resource.App{Resource: resource.Resource{GUID: "app-1"}, Name: "app", State: tt.state}, "org", "space", "old-droplet", "", "", tt.restart, time.Second)
 			if err != nil {
 				t.Fatal(err)
 			}

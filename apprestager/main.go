@@ -204,12 +204,13 @@ func main() {
 
 	jobs := make(chan appTarget)
 	var wg sync.WaitGroup
-	var successfulRestages atomic.Int32
+	var successfulRestages int
+	var successfulRestagesMu sync.Mutex
 	var failedRestages atomic.Int32
 	for i := 0; i < *concurrency; i++ {
 		wg.Go(func() {
 			for job := range jobs {
-				if err := restageApp(successfulRestages.Load(), ctx, cfClient, job.app, job.orgName, job.spaceName, job.currentDropletGUID, job.buildpackName, job.buildpackVersion, *restart, *deploymentTimeout); err != nil {
+				if err := restageApp(ctx, cfClient, job.app, job.orgName, job.spaceName, job.currentDropletGUID, job.buildpackName, job.buildpackVersion, *restart, *deploymentTimeout); err != nil {
 					failedRestages.Add(1)
 					log.Printf("failed restage %s/%s/%s: %v", job.orgName, job.spaceName, job.app.Name, err)
 					if notifications != nil {
@@ -219,7 +220,10 @@ func main() {
 					}
 					continue
 				}
-				successfulRestages.Add(1)
+				successfulRestagesMu.Lock()
+				successfulRestages++
+				log.Printf("%d - completed restage %s/%s/%s", successfulRestages, job.orgName, job.spaceName, job.app.Name)
+				successfulRestagesMu.Unlock()
 			}
 		})
 	}
@@ -231,7 +235,7 @@ func main() {
 	close(jobs)
 	wg.Wait()
 
-	log.Printf("completed restage scan for buildpack %q version %q: %d restages performed, %d restages failed", *buildpackName, *buildpackVersion, successfulRestages.Load(), failedRestages.Load())
+	log.Printf("completed restage scan for buildpack %q version %q: %d restages performed, %d restages failed", *buildpackName, *buildpackVersion, successfulRestages, failedRestages.Load())
 	if notifications != nil {
 		if err := notifications.Write(os.Stdout); err != nil {
 			log.Fatalf("failed to output failure emails: %v", err)
@@ -442,7 +446,7 @@ func outdatedCurrentBuildpack(ctx context.Context, cfClient *client.Client, app 
 	return droplet.GUID, outdatedName, desiredVersion, found, nil
 }
 
-func restageApp(successfulRestages int32, ctx context.Context, cfClient *client.Client, app *resource.App, orgName, spaceName, currentDropletGUID, buildpackName, buildpackVersion string, restart bool, deploymentTimeout time.Duration) error {
+func restageApp(ctx context.Context, cfClient *client.Client, app *resource.App, orgName, spaceName, currentDropletGUID, buildpackName, buildpackVersion string, restart bool, deploymentTimeout time.Duration) error {
 	log.Printf("restaging %s/%s/%s current-droplet-guid=%s buildpack=%s desired-version=%s", orgName, spaceName, app.Name, currentDropletGUID, buildpackName, buildpackVersion)
 
 	readyPackageOpts := client.NewPackageListOptions()
@@ -487,7 +491,6 @@ func restageApp(successfulRestages int32, ctx context.Context, cfClient *client.
 	} else if _, err := cfClient.Droplets.SetCurrentAssociationForApp(ctx, app.GUID, stagedBuild.Droplet.GUID); err != nil {
 		return fmt.Errorf("set current droplet for app %s to %s: %w", app.Name, stagedBuild.Droplet.GUID, err)
 	}
-	log.Printf("%d - completed restage %s/%s/%s", successfulRestages, orgName, spaceName, app.Name)
 	return nil
 }
 
