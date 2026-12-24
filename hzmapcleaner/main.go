@@ -3,11 +3,12 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
+	"time"
+
 	"github.com/hazelcast/hazelcast-go-client"
 	"github.com/hazelcast/hazelcast-go-client/logger"
 	"github.com/hazelcast/hazelcast-go-client/types"
-	"os"
-	"time"
 )
 
 var (
@@ -106,7 +107,7 @@ func main() {
 			}
 		}
 		if errCount > 0 {
-			fmt.Printf("encountered %d errors, exiting with non-zero exitcode\n", errCount)
+			fmt.Printf("encountered %d errors, exiting with non-zero exit code\n", errCount)
 			os.Exit(1)
 		}
 		if err = client.Shutdown(ctx); err != nil {
