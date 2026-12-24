@@ -26,7 +26,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/sso v1.41.3 // indirect
 	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.46.3 // indirect
 	github.com/aws/aws-sdk-go-v2/service/sts v1.57.3 // indirect
-	github.com/aws/smithy-go v1.32.0 // indirect
+	github.com/aws/smithy-go v1.32.1 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/go-ole/go-ole v1.3.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
@@ -53,5 +53,5 @@ replace (
 	golang.org/x/mod => golang.org/x/mod v0.44.0
 	golang.org/x/net => golang.org/x/net v0.65.0
 	golang.org/x/text => golang.org/x/text v0.45.0
-	golang.org/x/tools => golang.org/x/tools v0.53.0
+	golang.org/x/tools => golang.org/x/tools v0.54.0
 )
