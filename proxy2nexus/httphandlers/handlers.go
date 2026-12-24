@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rabobank/proxy2nexus/conf"
+	"github.com/rabobank/go-utils/proxy2nexus/conf"
 )
 
 func HandleRequest(req *http.Request) {

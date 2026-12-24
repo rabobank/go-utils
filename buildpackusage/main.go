@@ -1,4 +1,4 @@
-package main
+package buildpackusage
 
 import (
 	"context"
@@ -105,7 +105,8 @@ func getCFClient() *client.Client {
 	return cfClient
 }
 
-func main() {
+// Run executes buildpackusage.
+func Run() {
 	if !environmentComplete() {
 		os.Exit(8)
 	}

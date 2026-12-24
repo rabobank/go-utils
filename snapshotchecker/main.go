@@ -1,4 +1,4 @@
-package main
+package snapshotchecker
 
 import (
 	"bufio"
@@ -50,7 +50,8 @@ var (
 	alertMails         []AlertMail
 )
 
-func main() {
+// Run executes snapshotchecker.
+func Run() {
 	if !environmentComplete() {
 		os.Exit(1)
 	}
@@ -98,9 +99,13 @@ func main() {
 }
 
 func createAlert(dbInstance types.DBInstance) {
+	status := "unknown"
 	if dbInstance.DBInstanceStatus == nil {
 		log.Printf("DB instance %s has no status; continuing alert evaluation", *dbInstance.DBInstanceIdentifier)
-	} else if *dbInstance.DBInstanceStatus == "stopped" || *dbInstance.DBInstanceStatus == "deleting" {
+	} else {
+		status = *dbInstance.DBInstanceStatus
+	}
+	if status == "stopped" || status == "deleting" {
 		return
 	}
 
@@ -122,7 +127,7 @@ func createAlert(dbInstance types.DBInstance) {
 		}
 	}
 	if spaceConfig, found := orgsSpaces[fmt.Sprintf("%s/%s", org, space)]; found {
-		log.Printf("  Alerting DB name: %s with status %s, org: %s, space: %s contact: %s\n", *dbInstance.DBInstanceIdentifier, *dbInstance.DBInstanceStatus, org, space, spaceConfig.Metadata.Contact)
+		log.Printf("  Alerting DB name: %s with status %s, org: %s, space: %s contact: %s\n", *dbInstance.DBInstanceIdentifier, status, org, space, spaceConfig.Metadata.Contact)
 		subject := fmt.Sprintf("RDS Snapshot alert for org: %s, space: %s, DB: %s, Service Instance: %s", org, space, *dbInstance.DBInstanceIdentifier, serviceInstance)
 		body := fmt.Sprintf("The most recent snapshot for RDS instance %s (org: %s, space: %s, service instance: %s) is older than %d days.\n", *dbInstance.DBInstanceIdentifier, org, space, serviceInstance, thresholdDays)
 		body += fmt.Sprintf("Contact team Panzer for more details.\n")

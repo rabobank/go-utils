@@ -1,4 +1,4 @@
-package main
+package memndisktrimmer
 
 import (
 	"context"
@@ -193,7 +193,8 @@ func getCFClient() (cfClient *client.Client) {
 	return
 }
 
-func main() {
+// Run executes memndisktrimmer.
+func Run() {
 	if !environmentComplete() {
 		os.Exit(8)
 	}

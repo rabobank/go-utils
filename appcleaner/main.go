@@ -1,10 +1,11 @@
-package main
+package appcleaner
 
 import (
 	"context"
 	"fmt"
 	"log"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -128,26 +129,25 @@ func getCFClient() (cfClient *client.Client) {
 	var err error
 	if cfConfig, err = config.New(apiAddress, config.ClientCredentials(cfUsername, cfPassword), config.SkipTLSValidation()); err != nil {
 		log.Fatalf("failed to create new config: %s", err)
-	} else {
-		if cfClient, err = client.New(cfConfig); err != nil {
-			log.Fatalf("failed to create new client: %s", err)
-		} else {
-			// refresh the client every hour to get a new refresh token
-			go func() {
-				channel := time.Tick(time.Duration(90) * time.Minute)
-				for range channel {
-					cfClient, err = client.New(cfConfig)
-					if err != nil {
-						log.Printf("failed to refresh cfclient, error is %s", err)
-					}
-				}
-			}()
-		}
 	}
+	if cfClient, err = client.New(cfConfig); err != nil {
+		log.Fatalf("failed to create new client: %s", err)
+	}
+	// refresh the client every hour to get a new refresh token
+	go func() {
+		channel := time.Tick(time.Duration(90) * time.Minute)
+		for range channel {
+			cfClient, err = client.New(cfConfig)
+			if err != nil {
+				log.Printf("failed to refresh cfclient, error is %s", err)
+			}
+		}
+	}()
 	return
 }
 
-func main() {
+// Run executes appcleaner.
+func Run() {
 	if !environmentComplete() {
 		os.Exit(8)
 	}
@@ -163,12 +163,12 @@ func main() {
 				os.Exit(1)
 			} else {
 				for _, org := range orgs {
-					if !orgNameExcluded(org.Name) {
+					if !slices.Contains(excludedOrgs, org.Name) {
 						if spaces, err := cfClient.Spaces.ListAll(ctx, &client.SpaceListOptions{ListOptions: &client.ListOptions{}, OrganizationGUIDs: client.Filter{Values: []string{org.GUID}}}); err != nil {
 							log.Fatalf("failed to list spaces: %s", err)
 						} else {
 							for _, space := range spaces {
-								if !spaceNameExcluded(space.Name) {
+								if !slices.Contains(excludedSpaces, space.Name) {
 									if apps, err := cfClient.Applications.ListAll(ctx, &client.AppListOptions{ListOptions: &client.ListOptions{}, SpaceGUIDs: client.Filter{Values: []string{space.GUID}}}); err != nil {
 										log.Fatalf("failed to list all apps: %s", err)
 									} else {
@@ -196,24 +196,6 @@ func main() {
 			log.Printf("\nexecutionTime: %.0f secs, total victims: %d", time.Now().Sub(startTime).Seconds(), totalVictims)
 		}
 	}
-}
-
-func orgNameExcluded(orgName string) bool {
-	for _, excludedOrg := range excludedOrgs {
-		if orgName == excludedOrg {
-			return true
-		}
-	}
-	return false
-}
-
-func spaceNameExcluded(spaceName string) bool {
-	for _, excludedSpace := range excludedSpaces {
-		if spaceName == excludedSpace {
-			return true
-		}
-	}
-	return false
 }
 
 func dailyOrWeeklyStop(org *resource.Organization, space *resource.Space, app resource.App) {

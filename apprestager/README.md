@@ -1,6 +1,6 @@
 # apprestager
 
-Run `go run . -help` for the available filters and options. By default, restaging
+Run `go-utils apprestager -help` for the available filters and options. By default, restaging
 updates the app's current droplet without restarting it. Use `-restart` to
 roll out the new droplet to apps that were running before restaging.
 

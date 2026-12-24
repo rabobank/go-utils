@@ -1,16 +1,18 @@
-package main
+package serviceinstancecleaner
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/cloudfoundry/go-cfclient/v3/client"
-	"github.com/cloudfoundry/go-cfclient/v3/config"
 	"log"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/cloudfoundry/go-cfclient/v3/client"
+	"github.com/cloudfoundry/go-cfclient/v3/config"
 )
 
 var (
@@ -120,23 +122,23 @@ func getCFClient() {
 	} else {
 		if cfClient, err = client.New(cfConfig); err != nil {
 			log.Fatalf("failed to create new client: %s", err)
-		} else {
-			// refresh the client every hour to get a new refresh token
-			go func() {
-				channel := time.Tick(time.Duration(90) * time.Minute)
-				for range channel {
-					cfClient, err = client.New(cfConfig)
-					if err != nil {
-						log.Printf("failed to refresh cfclient, error is %s", err)
-					}
-				}
-			}()
 		}
+		// refresh the client every hour to get a new refresh token
+		go func() {
+			channel := time.Tick(time.Duration(90) * time.Minute)
+			for range channel {
+				cfClient, err = client.New(cfConfig)
+				if err != nil {
+					log.Printf("failed to refresh cfclient, error is %s", err)
+				}
+			}
+		}()
 	}
 	return
 }
 
-func main() {
+// Run executes serviceinstancecleaner.
+func Run() {
 	if !environmentComplete() {
 		os.Exit(8)
 	}
@@ -153,12 +155,12 @@ func main() {
 		} else {
 			fmt.Printf("%-15s %-60s %-20s %-20s %-30s %-40s\n", "Offering name", "Service Instance", "Updated At", "Last operation", "Org", "Space")
 			for _, org := range orgs {
-				if !orgNameExcluded(org.Name) {
+				if !slices.Contains(excludedOrgs, org.Name) {
 					if spaces, _, err := cfClient.Spaces.List(ctx, &client.SpaceListOptions{OrganizationGUIDs: client.Filter{Values: []string{org.GUID}}}); err != nil {
 						log.Fatalf("failed to list spaces: %s", err)
 					} else {
 						for _, space := range spaces {
-							if !spaceNameExcluded(space.Name) {
+							if !slices.Contains(excludedSpaces, space.Name) {
 								for _, servicePlan := range servicePlans {
 									serviceInstanceListOptions := client.ServiceInstanceListOptions{
 										ListOptions:      &client.ListOptions{PerPage: 4999, UpdatedAts: dateFilter},
@@ -200,24 +202,6 @@ func main() {
 	}
 }
 
-func orgNameExcluded(orgName string) bool {
-	for _, excludedOrg := range excludedOrgs {
-		if orgName == excludedOrg {
-			return true
-		}
-	}
-	return false
-}
-
-func spaceNameExcluded(spaceName string) bool {
-	for _, excludedSpace := range excludedSpaces {
-		if spaceName == excludedSpace {
-			return true
-		}
-	}
-	return false
-}
-
 func offeringNameByGuid(offeringGuid string) string {
 	if offeringNamesByGuid[offeringGuid] != "" {
 		return offeringNamesByGuid[offeringGuid]
@@ -250,10 +234,9 @@ func hasRecentBindingActions(serviceInstanceGuid string, spaceGuid string) bool 
 				if err = json.Unmarshal(eventDataBytes, &eventData); err != nil {
 					log.Printf("failed to unmarshal event data: %s", err)
 					return true // just so we don't delete stuff in case of error
-				} else {
-					if eventData.Request.Relationships.ServiceInstance.Data.GUID == serviceInstanceGuid {
-						return true
-					}
+				}
+				if eventData.Request.Relationships.ServiceInstance.Data.GUID == serviceInstanceGuid {
+					return true
 				}
 			}
 		}

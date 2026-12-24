@@ -1,4 +1,4 @@
-package main
+package orphanroutepolicycleaner
 
 import (
 	"context"
@@ -95,7 +95,8 @@ func getCFClient() (cfClient *client.Client) {
 	return
 }
 
-func main() {
+// Run executes orphanroutepolicycleaner.
+func Run() {
 	startTime := time.Now()
 	if !environmentComplete() {
 		os.Exit(8)
