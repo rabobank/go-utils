@@ -1,0 +1,84 @@
+name: Build and Release
+run-name: Build and Release
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  check-pr-author:
+    name: Check merged PR author
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+    steps:
+      - name: Check whether the pushed commit belongs to a Dependabot PR
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          has_dependabot_pr=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" --jq 'any(.[]; .user.login == "dependabot[bot]")')
+          commit_author=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}" --jq '.author.login // ""')
+          if [[ "$has_dependabot_pr" == "true" || "$commit_author" == "dependabot[bot]" ]]; then
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-job:
+    name: Build go-utils
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Go version
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+      - name: Install versioning tool
+        run: go install github.com/xchapter7x/versioning@latest
+      - name: Determine Version
+        id: determine_version
+        run: |
+          echo VERSION=$(~/go/bin/versioning bump_patch) >> ${GITHUB_ENV}
+      - name: Build go-utils
+        env:
+          COMMIT: ${{ github.sha }}
+        run: .github/scripts/build.sh
+      - name: upload go-utils
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  release_job:
+    name: Release go-utils
+    runs-on: ubuntu-latest
+    needs: build-job
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Install versioning tool
+        run: go install github.com/xchapter7x/versioning@latest
+      - name: Determine Version
+        id: determine_version
+        run: |
+          echo VERSION=$(~/go/bin/versioning bump_patch) >> ${GITHUB_ENV}
+      - name: Download Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - name: Create Release using gh
+        uses: softprops/action-gh-release@v2.2.2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          body: "Release ${{ env.VERSION }}"
+          files: dist/*
+          tag_name: ${{ env.VERSION }}
+
