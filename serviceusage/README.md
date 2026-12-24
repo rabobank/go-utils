@@ -12,8 +12,8 @@ A simple program that iterates over cf service instances of the given service_of
 
 ## Output
 
-`./serviceusage` keeps the original startup messages and fixed-width table on
-stdout. Use `./serviceusage --json` to opt in to a JSON array on stdout, with
+`go-utils serviceusage` keeps the original startup messages and fixed-width table on
+stdout. Use `go-utils serviceusage --json` to opt in to a JSON array on stdout, with
 startup messages and diagnostics on stderr. No matching rows produce `[]`.
 
 Each record has seven string fields: `offering_name`, `service_instance`,

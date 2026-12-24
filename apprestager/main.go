@@ -1,4 +1,4 @@
-package main
+package apprestager
 
 import (
 	"context"
@@ -36,9 +36,11 @@ type buildpackVersionLookup struct {
 
 var buildpackFilenameVersion = regexp.MustCompile(`-v([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)\.zip$`)
 
-func init() {
+// Run executes apprestager.
+func Run() {
 	log.SetFlags(log.LstdFlags)
 	log.SetOutput(os.Stderr)
+	main()
 }
 
 func main() {

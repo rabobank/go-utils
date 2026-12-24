@@ -1,4 +1,4 @@
-package main
+package uaausercleaner
 
 import (
 	"fmt"
@@ -85,7 +85,8 @@ func environmentComplete() bool {
 	return envComplete
 }
 
-func main() {
+// Run executes uaausercleaner.
+func Run() {
 	if !environmentComplete() {
 		os.Exit(8)
 	}

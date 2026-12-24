@@ -1,16 +1,17 @@
-package main
+package proxy2nexus
 
 import (
 	"fmt"
-	"github.com/rabobank/proxy2nexus/conf"
-	"github.com/rabobank/proxy2nexus/httphandlers"
+	"github.com/rabobank/go-utils/proxy2nexus/conf"
+	"github.com/rabobank/go-utils/proxy2nexus/httphandlers"
 	"log"
 	"net/http"
 	"net/http/httputil"
 	"time"
 )
 
-func main() {
+// Run executes proxy2nexus.
+func Run() {
 
 	conf.InitConfig()
 

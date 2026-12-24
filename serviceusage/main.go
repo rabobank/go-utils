@@ -1,13 +1,10 @@
-package main
+package serviceusage
 
 import (
 	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
-	"github.com/cloudfoundry/go-cfclient/v3/client"
-	"github.com/cloudfoundry/go-cfclient/v3/config"
-	"github.com/cloudfoundry/go-cfclient/v3/resource"
 	"io"
 	"log"
 	"os"
@@ -15,6 +12,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/cloudfoundry/go-cfclient/v3/client"
+	"github.com/cloudfoundry/go-cfclient/v3/config"
+	"github.com/cloudfoundry/go-cfclient/v3/resource"
 )
 
 var (
@@ -35,39 +36,39 @@ var (
 func environmentComplete(diagnostics io.Writer) bool {
 	envComplete := true
 	if apiAddress == "" {
-		fmt.Fprintln(diagnostics, "missing envvar : CF_API_ADDR")
+		_, _ = fmt.Fprintln(diagnostics, "missing envvar : CF_API_ADDR")
 		envComplete = false
 	}
 	if cfUsername == "" {
-		fmt.Fprintln(diagnostics, "missing envvar : CF_USERNAME")
+		_, _ = fmt.Fprintln(diagnostics, "missing envvar : CF_USERNAME")
 		envComplete = false
 	}
 	if cfPassword == "" {
-		fmt.Fprintln(diagnostics, "missing envvar : CF_PASSWORD")
+		_, _ = fmt.Fprintln(diagnostics, "missing envvar : CF_PASSWORD")
 		envComplete = false
 	}
 
 	if serviceOfferingsStr == "" {
-		fmt.Fprintln(diagnostics, "missing envvar : SERVICE_OFFERINGS")
+		_, _ = fmt.Fprintln(diagnostics, "missing envvar : SERVICE_OFFERINGS")
 		envComplete = false
 	} else {
-		for _, serviceOffering := range strings.Split(serviceOfferingsStr, ",") {
+		for serviceOffering := range strings.SplitSeq(serviceOfferingsStr, ",") {
 			trimmed := strings.TrimSpace(serviceOffering)
 			if trimmed != "" {
 				serviceOfferings = append(serviceOfferings, trimmed)
 			}
 		}
 		if len(serviceOfferings) == 0 {
-			fmt.Fprintln(diagnostics, "missing envvar : SERVICE_OFFERINGS (no valid offerings after parsing)")
+			_, _ = fmt.Fprintln(diagnostics, "missing envvar : SERVICE_OFFERINGS (no valid offerings after parsing)")
 			envComplete = false
 		}
 	}
 
 	if envComplete {
-		fmt.Fprintln(diagnostics, "Running with the following options:")
-		fmt.Fprintf(diagnostics, " CF_API_ADDR: %s\n", apiAddress)
-		fmt.Fprintf(diagnostics, " CF_USERNAME: %s\n", cfUsername)
-		fmt.Fprintf(diagnostics, " SERVICE_OFFERINGS: %s\n\n", serviceOfferings)
+		_, _ = fmt.Fprintln(diagnostics, "Running with the following options:")
+		_, _ = fmt.Fprintf(diagnostics, " CF_API_ADDR: %s\n", apiAddress)
+		_, _ = fmt.Fprintf(diagnostics, " CF_USERNAME: %s\n", cfUsername)
+		_, _ = fmt.Fprintf(diagnostics, " SERVICE_OFFERINGS: %s\n\n", serviceOfferings)
 		getCFClient()
 	}
 
@@ -78,27 +79,25 @@ func getCFClient() {
 	var err error
 	if cfConfig, err = config.New(apiAddress, config.ClientCredentials(cfUsername, cfPassword), config.SkipTLSValidation()); err != nil {
 		log.Fatalf("failed to create new config: %s", err)
-	} else {
-		if cfClient, err = client.New(cfConfig); err != nil {
-			log.Fatalf("failed to create new client: %s", err)
-		} else {
-			// refresh the client every 90 minutes to get a new refresh token
-			go func() {
-				ticker := time.NewTicker(90 * time.Minute)
-				defer ticker.Stop()
-				for range ticker.C {
-					newClient, err := client.New(cfConfig)
-					if err != nil {
-						log.Printf("failed to refresh cfclient, error is %s", err)
-					} else {
-						cfClientMu.Lock()
-						cfClient = newClient
-						cfClientMu.Unlock()
-					}
-				}
-			}()
-		}
 	}
+	if cfClient, err = client.New(cfConfig); err != nil {
+		log.Fatalf("failed to create new client: %s", err)
+	}
+	// refresh the client every 90 minutes to get a new refresh token
+	go func() {
+		ticker := time.NewTicker(90 * time.Minute)
+		defer ticker.Stop()
+		for range ticker.C {
+			newClient, err := client.New(cfConfig)
+			if err != nil {
+				log.Printf("failed to refresh cfclient, error is %s", err)
+			} else {
+				cfClientMu.Lock()
+				cfClient = newClient
+				cfClientMu.Unlock()
+			}
+		}
+	}()
 	return
 }
 
@@ -112,7 +111,8 @@ type outputRow struct {
 	AppName         string `json:"bound_app"`
 }
 
-func main() {
+// Run executes serviceusage.
+func Run() {
 	jsonOutput := flag.Bool("json", false, "write service usage records as a JSON array")
 	flag.Parse()
 	diagnostics := os.Stdout
@@ -230,10 +230,10 @@ func getOrgByGuidCached(orgGuid string) (org *resource.Organization, err error) 
 	}
 	if org, err = cfClient.Organizations.Get(ctx, orgGuid); err != nil {
 		return nil, err
-	} else {
-		orgCacheByGuid[orgGuid] = org
-		return org, err
 	}
+
+	orgCacheByGuid[orgGuid] = org
+	return org, err
 }
 
 func getSpaceByGuidCached(spaceGuid string) (space *resource.Space, err error) {
@@ -243,8 +243,8 @@ func getSpaceByGuidCached(spaceGuid string) (space *resource.Space, err error) {
 	}
 	if space, err = cfClient.Spaces.Get(ctx, spaceGuid); err != nil {
 		return nil, err
-	} else {
-		spaceCacheByGuid[spaceGuid] = space
-		return space, err
 	}
+
+	spaceCacheByGuid[spaceGuid] = space
+	return space, err
 }

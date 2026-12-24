@@ -1,4 +1,4 @@
-package main
+package appgwrewrites
 
 import (
 	"encoding/json"
@@ -6,7 +6,8 @@ import (
 	"os"
 )
 
-func main() {
+// Run executes appgwrewrites.
+func Run() {
 	rules := Rules{}
 	err := json.NewDecoder(os.Stdin).Decode(&rules)
 	if err != nil {
