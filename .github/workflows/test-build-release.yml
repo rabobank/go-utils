@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+      - ONEMODULE
 
 jobs:
   check-pr-author:
